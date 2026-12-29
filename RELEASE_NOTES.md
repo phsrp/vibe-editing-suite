@@ -1,7 +1,16 @@
-- Menus at the top of both editors: every feature in one place, with its keyboard shortcut next to it
-- Right-click a clip on the timeline for split, copy, duplicate, group, nest, colour and export; right-click the time ruler for In and Out marks
-- A tidier timeline toolbar: only the things you use all the time (the rest is in the menus)
-- The play bar under the preview is grouped: In and Out marks, play with one-frame steps, and Lift and Extract for the marked part
-- Keyboard shortcuts window in sections, with a search box
-- Your own transitions: the folder buttons are now in the Transition tab
-- The tutorial is updated for the new layout
+- Speed ramps: the speed of a clip can change along the way, with ready-made ones like slow motion in the middle
+- Animated effects: blur, glow, brightness, saturation and the other sliders now have keyframes
+- Sound tools: a noise gate (silences everything below a level), equaliser, compressor, auto-duck (music goes down while someone speaks) and crossfades
+- Mono and back to stereo for every sound track, with one click (the stereo original is always kept)
+- Word-by-word captions: each word lights up as it is said
+- Transitions, blend modes and adjustment layers on the upper video tracks
+- Shapes and stickers: arrows, boxes, speech bubbles, a progress bar, a countdown and more
+- Colour scopes in the Colour tab
+- Find the cuts in a recording, and put markers on the beat of the music
+- Several cameras of the same moment in one clip: they line up by their sound, and keys 1 to 9 switch between them
+- Several timelines in one project
+- Save your own looks and title styles, and use them in every project
+- Export a GIF, one frame, a see-through video, ProRes or WebM, and line up several exports in a queue
+- The inspector has more, smaller tabs, so each one stays short
+- The tutorial and the AI connection know all of this
+- Fixed: jumping to another moment while the video plays always works now (sometimes playback carried on from the old place)

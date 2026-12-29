@@ -74,6 +74,10 @@ contextBridge.exposeInMainWorld('api', {
     return () => ipcRenderer.removeListener('stab:progress', h)
   },
   measureLoudness: (o) => ipcRenderer.invoke('audio:loudness', o),
+  speechTimes: (o) => ipcRenderer.invoke('audio:speech', o),
+  sceneCuts: (o) => ipcRenderer.invoke('media:scenes', o),
+  syncOffset: (o) => ipcRenderer.invoke('audio:sync', o),
+  beatTimes: (o) => ipcRenderer.invoke('audio:beats', o),
   modelsStatus: () => ipcRenderer.invoke('models:status'),
   modelsDownload: (set) => ipcRenderer.invoke('models:download', set),
   onModelsProgress: (cb) => {

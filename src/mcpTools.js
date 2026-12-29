@@ -1,7 +1,7 @@
 // The AI connection, page side: what each tool does (the list and its descriptions are in electron/mcpTools.js).
 // An AI app goes through the same actions as the buttons, so its changes show up at once and Ctrl+Z takes them back.
 // mcpApp.js = the editor as a whole, mcpPicture.js = what is special in picture projects, this file = the rest.
-import { layout, overlayLayout, audioLayout, srcAt, tlOf, projectDuration, sectionOf, piecesOf, clipPieces, rowKeys, rowHeight, rowKind, ROW_MIN, ROW_MAX, markRange, trimEdit, speedOf, hasAttached, isLocked, streamCount, streamAudioOf, audioClipVol, copySelection, clipPicture, aspectRatio, ASPECTS, uid } from './state.js'
+import { cleanActive, layout, overlayLayout, audioLayout, srcAt, tlOf, projectDuration, sectionOf, piecesOf, clipPieces, rowKeys, rowHeight, rowKind, ROW_MIN, ROW_MAX, markRange, trimEdit, speedOf, hasAttached, isLocked, streamCount, streamAudioOf, audioClipVol, copySelection, clipPicture, aspectRatio, ASPECTS, uid } from './state.js'
 import { evalProp, keyAt, PROPS, EASES, WARP_ZERO } from './motion.js'
 import { CC_DEFAULTS, CC_SLIDERS, CC_PRESETS, FX_SLIDERS } from './effects.js'
 import { TEXT_PRESETS } from './textRender.js'
@@ -13,12 +13,17 @@ import { appTool } from './mcpApp.js'
 import { pictureTool, isPictureTool, textBox } from './mcpPicture.js'
 import { makeCaptions, toSrt } from './whisper.js'
 import { sequenceWords, wordsRange, fillerRanges, pauseRanges } from './TranscriptDialog.jsx'
-import { runExport, cancelExport, isExporting } from './exporter.js'
+import { runExport, cancelExport, isExporting, extOf } from './exporter.js'
 import { load as exportDefaults, presetPatch } from './ExportTab.jsx'
 import { LABELS } from './labels.js'
 import { BUILTIN_LUTS, loadLut } from './luts.js'
 import { stabState } from './stabilize.js'
 import { nestPlan, makeNest } from './nest.js'
+import { madeKind, madeName } from './made.js'
+import { seqList, seqOpen } from './sequences.js'
+import { camOf } from './multicam.js'
+import { addToQueue } from './exportQueue.js'
+import { moreTool, MORE_TOOLS, rampFromArgs } from './mcpMore.js'
 
 const round = (v) => (typeof v === 'number' ? Math.round(v * 1000) / 1000 : v)
 const wait = (ms = 90) => new Promise((r) => setTimeout(r, ms))
@@ -73,14 +78,20 @@ function soundInfo(st, toTime) {
   if (st.fadeIn) o.fadeIn = round(st.fadeIn)
   if (st.fadeOut) o.fadeOut = round(st.fadeOut)
   if (st.env && st.env.length) o.volumeLine = st.env.map((p) => [round(toTime(p.t)), round(p.v)])
-  if (st.clean && (st.clean.nr || st.clean.rumble || st.clean.voice)) o.cleanUp = st.clean
+  if (cleanActive(st.clean)) o.cleanUp = st.clean
   return o
 }
 
 function describeClip(c, s, where) {
   const m = s.media.find((x) => x.id === c.mediaId)
-  const out = { id: c.id, kind: c.text ? 'text' : m ? m.type : 'audio', name: c.text ? c.text.content : m ? m.name : '?', start: round(c.start), end: round(c.start + c.dur), fileFrom: round(c.in), fileTo: round(c.out) }
+  const out = { id: c.id, kind: madeKind(c) === 'adjust' ? 'adjustment layer' : madeKind(c) || (m ? m.type : 'audio'), name: madeKind(c) ? madeName(c) : m ? m.name : '?', start: round(c.start), end: round(c.start + c.dur), fileFrom: round(c.in), fileTo: round(c.out) }
   if (c.speed) out.speed = c.speed
+  if (c.ramp && c.ramp.length) out.speedRamp = c.ramp.map((k) => [round(tlOf(c, k.t)), k.v])
+  if (c.blend) out.blend = c.blend
+  if (c.shape) out.shape = c.shape
+  if (c.fxk) out.effectKeyframes = Object.fromEntries(Object.entries(c.fxk).map(([p, l]) => [p, l.map((k) => ({ time: round(tlOf(c, k.t)), value: round(k.v) }))]))
+  if (c.trOut && c.trOut.name) out.transitionOut = { name: c.trOut.name, seconds: c.trOut.duration }
+  if (camOf(s, c)) out.camera = { showing: c.cam.angle + 1, cameras: camOf(s, c).angles.map((a) => a.name) }
   if (c.reverse) out.reverse = true
   if (c.gap) out.gapBefore = round(c.gap)
   if (c.groupId) out.group = c.groupId
@@ -131,18 +142,19 @@ function projectSummary(s) {
       tracks.push({ name: t.name, type: 'video', ...base, clips: overlayLayout(s.overlayClips).filter((c) => c.trackId === t.id).map((c) => describeClip(c, s, 'video')) })
     } else if (key.startsWith('a:')) {
       const t = s.audioTracks.find((x) => x.id === key.slice(2))
-      tracks.push({ name: t.name, type: 'audio', volume: t.volume, mute: !!t.mute, ...base, clips: audioLayout(s.audioClips).filter((c) => c.trackId === t.id).map((c) => describeClip(c, s, 'audio')) })
+      tracks.push({ name: t.name, type: 'audio', volume: t.volume, mute: !!t.mute, mono: !!t.mono, ...base, clips: audioLayout(s.audioClips).filter((c) => c.trackId === t.id).map((c) => describeClip(c, s, 'audio')) })
     } else if (key.startsWith('s:')) {
       // the sound of the main track's videos (stream n): its clips are the main clips, listed there with their sound
       const n = +key.slice(2)
       const st = s.streamSettings[n] || {}
-      tracks.push({ name: st.name || `Video audio ${n + 1}`, type: 'video sound', stream: n, volume: st.volume ?? 1, mute: !!st.mute, ...base })
+      tracks.push({ name: st.name || `Video audio ${n + 1}`, type: 'video sound', stream: n, volume: st.volume ?? 1, mute: !!st.mute, mono: !!st.mono, ...base })
     }
   }
   return {
     kind: 'video',
     length: round(projectDuration(s)),
     playhead: round(s.playhead),
+    ...(seqList(s).length > 1 ? { timelines: seqList(s).map((q) => ({ id: q.id, name: q.name, open: q.id === seqOpen(s) || undefined })) } : {}),
     shape: s.aspect,
     files: s.media.map((m) => ({ id: m.id, name: m.name, type: m.type, seconds: round(m.duration), width: m.width, height: m.height, audioStreams: (m.audioStreams || []).length, hasTranscript: !!(s.transcripts && s.transcripts[m.id]), missing: !!m.missing, ...(m.mark ? { usesPart: [round(m.mark.in ?? 0), round(m.mark.out ?? m.duration)] } : {}), ...(m.nest ? { nest: true } : {}) })),
     marks: { in: s.mark && s.mark.in != null ? round(s.mark.in) : null, out: s.mark && s.mark.out != null ? round(s.mark.out) : null },
@@ -176,7 +188,7 @@ function soundOf(s, id) {
   return { st: audioClipVol(a), file: a.stream != null ? (m.audioFiles || [])[a.stream] : m.path, from: a.in, to: a.out, src: (t) => a.in + (t - a.start) }
 }
 
-const VIDEO_ONLY = new Set(['set_marks', 'set_source_marks', 'trim_edit', 'get_sound_levels', 'set_stabilize', 'nest_clips', 'open_nest', 'update_nest', 'get_transcript', 'get_words', 'remove_words', 'add_clip', 'move_clip', 'trim_clip', 'split_clip', 'copy_clips', 'paste_clips', 'duplicate_clips', 'group_clips', 'ungroup_clips', 'set_label', 'freeze_frame', 'close_gap', 'cut_ranges', 'set_speed', 'set_transition', 'follow_subject', 'track_mask', 'subject_in_front', 'set_audio', 'add_marker', 'edit_marker', 'seek', 'set_playing', 'set_timeline_option', 'add_track', 'set_track', 'remove_track', 'set_aspect', 'remove_media', 'make_captions', 'save_subtitles', 'start_voiceover', 'stop_voiceover', 'open_export', 'export_video', 'list_versions', 'restore_version'])
+const VIDEO_ONLY = new Set([...MORE_TOOLS, 'set_marks', 'set_source_marks', 'trim_edit', 'get_sound_levels', 'set_stabilize', 'nest_clips', 'open_nest', 'update_nest', 'get_transcript', 'get_words', 'remove_words', 'add_clip', 'move_clip', 'trim_clip', 'split_clip', 'copy_clips', 'paste_clips', 'duplicate_clips', 'group_clips', 'ungroup_clips', 'set_label', 'freeze_frame', 'close_gap', 'cut_ranges', 'set_speed', 'set_transition', 'follow_subject', 'track_mask', 'subject_in_front', 'set_audio', 'add_marker', 'edit_marker', 'seek', 'set_playing', 'set_timeline_option', 'add_track', 'set_track', 'remove_track', 'set_aspect', 'remove_media', 'make_captions', 'save_subtitles', 'start_voiceover', 'stop_voiceover', 'open_export', 'export_video', 'list_versions', 'restore_version'])
 
 // ctx = the ref in App.jsx: project() = {id, handle} of the project in use, or null, and what the window can do
 export async function runTool(name, args, ctxRef) {
@@ -197,6 +209,8 @@ export async function runTool(name, args, ctxRef) {
   const D = h.dispatch
   const live = h.live()
   const s = state()
+
+  if (!pic && MORE_TOOLS.includes(name)) return moreTool(name, args, { s, state, D, picture, locate, audioIds, focus: () => ctx.focus(p.id) })
 
   switch (name) {
     case 'get_project':
@@ -504,6 +518,7 @@ export async function runTool(name, args, ctxRef) {
     }
     case 'set_speed': {
       const { clip } = picture(s, args.clipId)
+      if (args.ramp || args.rampPreset) D({ type: 'setRamp', id: clip.id, ramp: rampFromArgs(clip, args) })
       if (args.speed != null) D({ type: 'setSpeed', id: clip.id, speed: +args.speed })
       if (args.reverse != null) D({ type: 'setReverse', id: clip.id, value: !!args.reverse })
       return { text: 'Done.' }
@@ -588,11 +603,19 @@ export async function runTool(name, args, ctxRef) {
     }
     case 'set_transition': {
       const { clip, where } = picture(s, args.clipId)
-      need(where === 'main', 'Transitions only work on the main track.')
       if (args.name) {
         const names = (await window.api.listTransitions()).map((t) => t.name)
         need(names.includes(args.name), `There is no transition called ${args.name}. Use list_transitions.`)
       }
+      if (where !== 'main') {
+        // an upper track: it can also come in from nothing, and go out
+        const top = Math.floor(Math.min(4, clip.dur) * 100) / 100
+        const d = args.duration == null ? Math.min(1, top) : +args.duration
+        need(d > 0 && d <= top, `duration must be more than 0 and at most ${top} seconds here.`)
+        D({ type: 'setTransition', id: clip.id, ...(args.side === 'out' ? { side: 'out' } : {}), transition: args.name ? { name: args.name, duration: d } : null })
+        return { text: 'Done.' }
+      }
+      need(args.side !== 'out', 'side out only works on the upper video tracks. On the main track, set the transition of the clip after it.')
       const lay = layout(s.clips)
       const i = lay.findIndex((x) => x.id === clip.id)
       need(i > 0 || !args.name, 'The first clip has nothing before it to come from.')
@@ -772,6 +795,14 @@ export async function runTool(name, args, ctxRef) {
         need(['', 'clear', 'podcast', 'warm', 'phone'].includes(args.voice), 'voice is clear, podcast, warm, phone, or empty for as recorded.')
         clean.voice = args.voice
       }
+      if (args.noiseGate != null) {
+        need(args.noiseGate === 0 || (+args.noiseGate >= -80 && +args.noiseGate <= -10), 'noiseGate is -80 to -10 dB, or 0 for off.')
+        clean.gate = args.noiseGate === 0 ? null : +args.noiseGate
+      }
+      if (args.compressor != null) clean.comp = Math.max(0, Math.min(100, +args.compressor))
+      const eq = {}
+      for (const [k, a] of [['low', 'bass'], ['mid', 'middle'], ['high', 'treble']]) if (args[a] != null) eq[k] = Math.max(-12, Math.min(12, +args[a]))
+      if (Object.keys(eq).length) clean.eq = eq
       if (Object.keys(clean).length) patch.clean = clean
       let said = 'Done.'
       if (args.envelope) {
@@ -843,8 +874,9 @@ export async function runTool(name, args, ctxRef) {
       const lane = {}
       if (args.volume != null) lane.volume = Math.max(0, Math.min(2, +args.volume))
       if (args.mute != null) lane.mute = !!args.mute
+      if (args.mono != null) lane.mono = !!args.mono
       if (Object.keys(lane).length) {
-        need(key.startsWith('a:') || key.startsWith('s:'), 'Only sound tracks have a volume.')
+        need(key.startsWith('a:') || key.startsWith('s:'), 'Only sound tracks have a volume, mute or mono.')
         if (key.startsWith('a:')) D({ type: 'setTrack', id: key.slice(2), patch: lane })
         else D({ type: 'setStream', n: +key.slice(2), patch: lane })
       }
@@ -871,7 +903,7 @@ export async function runTool(name, args, ctxRef) {
       if (only) D({ type: 'selectMany', ids: args.clipIds })
       await wait()
       startJob({ title: 'Making captions', text: 'Loading the speech model…' }, async ({ progress, cancelled }) => {
-        const r = await makeCaptions({ state: state(), dispatch: D, folder: st.folder, only, language: args.language || '', maxChars: args.longestCaption > 0 ? +args.longestCaption : 36, style: look, replace: args.replace !== false, onMessage: (m) => progress(0, 100, m), onProgress: (f) => (cancelled() ? null : progress(Math.round(f * 100), 100)) })
+        const r = await makeCaptions({ state: state(), dispatch: D, folder: st.folder, only, language: args.language || '', maxChars: args.longestCaption > 0 ? +args.longestCaption : 36, style: look, replace: args.replace !== false, highlight: args.wordByWord ? { mode: args.wordByWord, ...(args.wordColor ? { color: args.wordColor } : {}) } : null, onMessage: (m) => progress(0, 100, m), onProgress: (f) => (cancelled() ? null : progress(Math.round(f * 100), 100)) })
         return r
       })
       return json({ state: 'started', next: 'Call check_job every 10 seconds or so until it says done.' })
@@ -922,15 +954,26 @@ export async function runTool(name, args, ctxRef) {
       return { text: 'The Export tab is open.' }
     case 'export_video': {
       need(s.clips.length || s.overlayClips.length, 'The timeline is empty.')
-      need(!isExporting() && !jobRunning(), 'Something else is running. Use check_job, or wait for it to finish.')
-      const st = { ...exportDefaults() }
+      need(args.queue || (!isExporting() && !jobRunning()), 'Something else is running. Use check_job, or wait for it to finish (or give queue to add this to the export queue).')
+      const st = { ...exportDefaults(), outputKind: 'video' }
       if (args.preset) {
         const patch = presetPatch(args.preset, projectDuration(s))
         need(patch, `There is no export preset ${args.preset}. See editor_info.`)
         Object.assign(st, patch)
       }
       for (const k of ['res', 'fps', 'codec', 'bitrate', 'container', 'speed', 'audioKbps', 'encoder', 'loudness', 'audioFormat']) if (args[k] != null) st[k] = args[k]
+      for (const k of ['gifFps', 'gifWidth', 'frameType', 'alphaType']) if (args[k] != null) st[k] = args[k]
+      const KINDS = { video: 'video', sound: 'audio', gif: 'gif', frame: 'frame', 'see-through': 'alpha' }
+      if (args.kind) {
+        need(KINDS[args.kind], `kind is one of ${Object.keys(KINDS).join(', ')}.`)
+        st.outputKind = KINDS[args.kind]
+      }
       if (args.soundOnly) st.outputKind = 'audio'
+      if (st.outputKind === 'frame') {
+        st.frameAt = args.frameTime == null ? s.playhead : +args.frameTime
+        need(st.frameAt >= 0 && st.frameAt <= projectDuration(s), `frameTime must be on the video, which is ${round(projectDuration(s))} s long.`)
+        st.frameAlpha = !!args.seeThrough
+      }
       const total = projectDuration(s)
       const mr = args.useMarks ? markRange(s) : null
       need(!args.useMarks || mr, 'Set In and Out marks first (set_marks).')
@@ -949,15 +992,20 @@ export async function runTool(name, args, ctxRef) {
         pieces = clipPieces(s, ids)
         need(pieces.reduce((n, [x, y]) => n + y - x, 0) >= 0.5, 'Those clips are shorter than half a second together.')
       }
-      const ext = st.outputKind === 'audio' ? st.audioFormat : st.container
+      const ext = extOf(st)
       need(String(args.path || '').toLowerCase().endsWith('.' + ext), `For these settings the path must end in .${ext}.`)
       const enc = await window.api.exportEncoders()
       if (st.encoder !== 'cpu' && !enc.available.includes(st.encoder)) st.encoder = 'cpu'
+      const toExport = () => (pieces ? piecesOf(state(), pieces) : part ? sectionOf(state(), a, b) : state())
+      if (args.queue) {
+        addToQueue({ state: toExport(), settings: st, outPath: args.path, name: String(args.path).split(/[\\/]/).pop() })
+        return { text: 'Added to the export queue. Start it with run_export_queue.' }
+      }
       startJob({ title: 'Exporting', text: 'Preparing…' }, async ({ progress, onCancel }) => {
         onCancel(cancelExport)
         let check = null
         const transitions = await window.api.listTransitions()
-        const file = await runExport({ state: pieces ? piecesOf(state(), pieces) : part ? sectionOf(state(), a, b) : state(), settings: st, transitions, outPath: args.path, onCheck: (c) => (check = c), onProgress: (x) => progress(Math.round(x.pct), 100, x.label) })
+        const file = await runExport({ state: toExport(), settings: st, transitions, outPath: args.path, onCheck: (c) => (check = c), onProgress: (x) => progress(Math.round(x.pct), 100, x.label) })
         return { file, check }
       })
       return json({ state: 'started', next: 'Call check_job every 15 seconds or so until it says done. The person sees the progress and can cancel.' })

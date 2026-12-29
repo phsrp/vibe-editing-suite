@@ -187,6 +187,7 @@ export function keyTimes(clip) {
   }
   for (const list of Object.values(clip.anim || {})) for (const k of list || []) add(k.t)
   for (const k of (clip.warp && clip.warp.keys) || []) add(k.t)
+  for (const list of Object.values(clip.fxk || {})) for (const k of list || []) add(k.t)
   return ts.sort((a, b) => a - b)
 }
 

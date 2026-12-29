@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from 'react'
-import { createRenderer } from './glRenderer.js'
+import { createRenderer, BLEND_IDS } from './glRenderer.js'
+import { fxAt } from './effects.js'
 import { evalTransform, evalWarp } from './motion.js'
 import { maskAt } from './masks.js'
 import { routeOutput, onDevices } from './audioDevices.js'
-import { layout, overlayLayout, audioLayout, audioSource, totalDuration, projectDuration, videoRowsBottomUp, toUrl, setVideoSrc, srcAt, speedOf, aspectRatio, previewSize, streamAudioOf, cleanActive, envAt, fadeAt } from './state.js'
+import { layout, overlayLayout, audioLayout, audioSource, totalDuration, projectDuration, videoRowsBottomUp, toUrl, setVideoSrc, srcAt, speedOf, speedAt, aspectRatio, previewSize, streamAudioOf, cleanActive, envAt, fadeAt } from './state.js'
 import WarpOverlay from './WarpOverlay.jsx'
-import { drawText, loadFont } from './textRender.js'
+import { isMade, drawMade, loadMade, overlayTrans, roomAfter, blankPicture } from './made.js'
 import TransformOverlay from './TransformOverlay.jsx'
 import MaskOverlay from './MaskOverlay.jsx'
 import { stabFor } from './stabilize.js'
@@ -137,11 +138,19 @@ export default function Preview({ state, dispatch, transitions, onCompiled, acti
 
     // Clean-up of a clip's sound (noise reduction, rumble, voice preset): ffmpeg renders a cleaned copy in the background
     // (the export uses the same chain). Until it is ready the plain sound plays.
+    const wanted = new Map() // the same key -> since when it is asked for
     const cleaned = new Map() // "file|settings" -> path of the cleaned copy, or null while it is being made
     function cleanedFile(file, clean) {
       if (!file || !cleanActive(clean)) return file
-      const key = file + '|' + JSON.stringify([clean.nr || 0, !!clean.rumble, clean.voice || ''])
+      const key = file + '|' + JSON.stringify(clean)
       if (!cleaned.has(key)) {
+        // not while a slider is still being dragged: a copy is only made once the settings have stayed the same for half a second
+        const now = performance.now()
+        const w = wanted.get(key)
+        if (!w || now - w.last > 300) return wanted.set(key, { first: now, last: now }) && file
+        w.last = now
+        if (now - w.first < 500) return file
+        wanted.delete(key)
         cleaned.set(key, null)
         window.api.cleanAudio({ file, clean }).then((p) => cleaned.set(key, p || file)).catch(() => cleaned.set(key, file))
       }
@@ -165,7 +174,13 @@ export default function Preview({ state, dispatch, transitions, onCompiled, acti
         const gain = ctx.createGain()
         ctx.createMediaElementSource(el).connect(gain)
         gain.connect(masterIn())
-        e = { el, gain, file }
+        // mono: a node with one channel mixes left and right into one; the master bus plays it on both sides
+        const mono = ctx.createGain()
+        mono.channelCount = 1
+        mono.channelCountMode = 'explicit'
+        mono.channelInterpretation = 'speakers'
+        mono.connect(masterIn())
+        e = { el, gain, mono, isMono: false, file }
         aels.current.set(key, e)
       }
       return e
@@ -195,7 +210,7 @@ export default function Preview({ state, dispatch, transitions, onCompiled, acti
             const st = s.streamSettings[n] || {}
             const own = streamAudioOf(c, n) // this clip's own volume and clean-up
             fade *= envAt(own.env, srcAt(c, t)) * fadeAt(t - c.start, c.dur, own.fadeIn, own.fadeOut) // its volume curve and fade handles
-            want.set(key, { file: cleanedFile(f, own.clean), src: srcAt(c, t), rate: speedOf(c), vol: st.mute || own.mute ? 0 : (st.volume ?? 1) * own.volume * fade })
+            want.set(key, { file: cleanedFile(f, own.clean), src: srcAt(c, t), rate: speedAt(c, t), mono: !!st.mono, vol: st.mute || own.mute ? 0 : (st.volume ?? 1) * own.volume * fade })
           } else if (upcoming) soon.push({ key, file: cleanedFile(f, streamAudioOf(c, n).clean), src: c.in })
         })
       })
@@ -206,13 +221,21 @@ export default function Preview({ state, dispatch, transitions, onCompiled, acti
         valid.add(key)
         const tr = s.audioTracks.find((x) => x.id === a.trackId)
         const active = t >= a.start && t < a.start + a.dur
-        if (active && !hid.has('a:' + a.trackId)) want.set(key, { file: cleanedFile(file, a.clean), src: a.in + (t - a.start), vol: (tr ? (tr.mute ? 0 : tr.volume) : 1) * (a.mute ? 0 : a.volume ?? 1) * envAt(a.env, a.in + (t - a.start)) * fadeAt(t - a.start, a.dur, a.fadeIn || 0, a.fadeOut || 0) })
+        if (active && !hid.has('a:' + a.trackId)) want.set(key, { file: cleanedFile(file, a.clean), src: a.in + (t - a.start), mono: !!(tr && tr.mono), vol: (tr ? (tr.mute ? 0 : tr.volume) : 1) * (a.mute ? 0 : a.volume ?? 1) * envAt(a.env, a.in + (t - a.start)) * fadeAt(t - a.start, a.dur, a.fadeIn || 0, a.fadeOut || 0) })
         else if (a.start > t && a.start - t < 3) soon.push({ key, file: cleanedFile(file, a.clean), src: a.in })
       }
       for (const [key, w] of want) {
         const ae = getAudio(key, w.file)
         const el = ae.el
         ae.gain.gain.value = Math.max(0, Math.min(4, w.vol))
+        if (ae.isMono !== !!w.mono) {
+          // the track was switched between mono and stereo
+          ae.isMono = !!w.mono
+          try {
+            ae.gain.disconnect()
+          } catch {}
+          ae.gain.connect(ae.isMono ? ae.mono : masterIn())
+        }
         const r = Math.min(16, (w.rate || 1) * Math.max(1, rateNow))
         if (el.playbackRate !== r) el.playbackRate = r
         if (s.playing && rateNow > 0 && rateNow <= 2) {
@@ -237,6 +260,7 @@ export default function Preview({ state, dispatch, transitions, onCompiled, acti
           e.el.load()
           try {
             e.gain.disconnect()
+            e.mono.disconnect()
           } catch {}
           aels.current.delete(key)
         } else if (!want.has(key) && !e.el.paused) e.el.pause()
@@ -257,22 +281,23 @@ export default function Preview({ state, dispatch, transitions, onCompiled, acti
       return p.path
     }
 
-    // text clips: the text is drawn onto a canvas (as big as the preview) which then is a picture like any other
+    // text and shape clips: they are drawn onto a canvas (as big as the preview) which then is a picture like any other
     const textCvs = new Map()
     function textLayer(c, t) {
       const W = canvasRef.current.width
       const H = canvasRef.current.height
+      if (c.adjust) return { el: 'under', w: W, h: H } // an adjustment layer: its picture is what lies under it
       let cv = textCvs.get(c.id)
       if (!cv) {
         cv = document.createElement('canvas')
         textCvs.set(c.id, cv)
-        loadFont(c.text)
+        loadMade(c)
       }
       if (cv.width !== W || cv.height !== H) {
         cv.width = W
         cv.height = H
       }
-      drawText(cv, c.text, t - c.start, c.dur)
+      drawMade(cv, c, t - c.start, c.dur)
       return { el: cv, w: W, h: H }
     }
 
@@ -304,7 +329,7 @@ export default function Preview({ state, dispatch, transitions, onCompiled, acti
           setVideoSrc(v, want)
         }
         const back = playing && rateNow < 0 // backwards: the video cannot play that way, it jumps to each frame instead
-        const vr = Math.min(16, speedOf(clip) * Math.max(1, rateNow))
+        const vr = Math.min(16, Math.max(0.0625, speedAt(clip, t) * Math.max(1, rateNow)))
         if (v.playbackRate !== vr) v.playbackRate = vr
         playing = playing && canPlay && !back
         if (back) {
@@ -371,7 +396,7 @@ export default function Preview({ state, dispatch, transitions, onCompiled, acti
           dispatch({ type: 'setPlaying', value: false })
           clock.playing = false
         }
-        dispatch({ type: 'setPlayhead', t })
+        dispatch({ type: 'setPlayhead', t, seek: s.seekId })
       } else {
         clock.playing = false
       }
@@ -406,19 +431,19 @@ export default function Preview({ state, dispatch, transitions, onCompiled, acti
         const cB = act.length > 1 ? act[1] : null
         const mA = mediaOf(cA)
         const mB = cB && mediaOf(cB)
-        const A = cA.text ? textLayer(cA, t) : mA ? syncClip(cA, t, s.playing, mA) : null
-        const B = cB && cB.text ? textLayer(cB, t) : cB && mB ? syncClip(cB, t, s.playing, mB) : null
+        const A = isMade(cA) ? textLayer(cA, t) : mA ? syncClip(cA, t, s.playing, mA) : null
+        const B = cB && isMade(cB) ? textLayer(cB, t) : cB && mB ? syncClip(cB, t, s.playing, mB) : null
         // each clip's motion (position / scale / rotation / opacity) and warp at this moment
         if (A) {
           A.tf = evalTransform(cA, motionAt(cA))
           A.warp = evalWarp(cA, motionAt(cA))
-          A.fx = cA.fx
+          A.fx = fxAt(cA, motionAt(cA))
           A.mask = maskAt(cA, motionAt(cA))
         }
         if (B) {
           B.tf = evalTransform(cB, motionAt(cB))
           B.warp = evalWarp(cB, motionAt(cB))
-          B.fx = cB.fx
+          B.fx = fxAt(cB, motionAt(cB))
           B.mask = maskAt(cB, motionAt(cB))
         }
         if (cB && B && A) layerFor.main = { A, B, name: cB.transition && cB.transition.name, progress: (t - cB.start) / cB.ov }
@@ -432,17 +457,38 @@ export default function Preview({ state, dispatch, transitions, onCompiled, acti
         const c = hit[hit.length - 1]
         if (!c) continue
         actIds.add(c.id)
-        const m = mediaOf(c)
-        const A = c.text ? textLayer(c, t) : m ? syncClip(c, t, s.playing, m) : null
+        // its picture at project time tt, with its motion, warp, effects and mask
+        const pictureOf = (x, tt) => {
+          const m = mediaOf(x)
+          const P = isMade(x) ? textLayer(x, tt) : m ? syncClip(x, tt, s.playing, m) : null
+          if (!P) return null
+          const ts = srcAt(x, tt)
+          P.tf = evalTransform(x, ts)
+          P.warp = evalWarp(x, ts)
+          P.fx = fxAt(x, ts)
+          P.mask = maskAt(x, ts)
+          return P
+        }
+        const A = pictureOf(c, t)
         if (!A) {
           missing = true
           continue
         }
-        A.tf = evalTransform(c, motionAt(c))
-        A.warp = evalWarp(c, motionAt(c))
-        A.fx = c.fx
-        A.mask = maskAt(c, motionAt(c))
-        layerFor['v:' + tr.id] = { A }
+        const blend = BLEND_IDS[c.blend] || 0
+        const tr2 = c.adjust ? { in: null, out: null } : overlayTrans(c, overlays)
+        if (tr2.in && t < c.start + tr2.in.d) {
+          // coming in: from the clip before it (it plays on for a moment, or stands still at its end) or from nothing
+          const p = tr2.in.prev
+          let from = blankPicture()
+          if (p) {
+            const last = p.start + p.dur + roomAfter(p, mediaOf(p), speedOf(p)) - 0.03
+            actIds.add(p.id)
+            from = pictureOf({ ...p, ...(last > p.start + p.dur ? { out: p.out + (last - p.start - p.dur) * speedOf(p), dur: last - p.start } : {}) }, Math.min(t, last))
+          }
+          if (!from) missing = true
+          layerFor['v:' + tr.id] = from ? { A: from, B: A, name: tr2.in.name, progress: (t - c.start) / tr2.in.d, blend } : { A, blend }
+        } else if (tr2.out && t > c.start + c.dur - tr2.out.d) layerFor['v:' + tr.id] = { A, B: blankPicture(), name: tr2.out.name, progress: 1 - (c.start + c.dur - t) / tr2.out.d, blend }
+        else layerFor['v:' + tr.id] = { A, blend }
       }
       for (const [id, e] of els.current) {
         if (e.kind === 'video' && !actIds.has(id) && !e.el.paused) e.el.pause()

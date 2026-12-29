@@ -30,7 +30,7 @@ export function nestState(state, plan) {
   let st = { ...state, lockedRows: [], selection: others }
   if (others.length) st = reducer(st, { type: 'deleteSelection', keepGap: true })
   st = sectionOf(st, plan.t0, plan.t1)
-  return { ...st, past: [], future: [], selection: [], playhead: 0, playing: false, mark: { in: null, out: null }, markers: [], lockedRows: state.lockedRows }
+  return { ...st, past: [], future: [], selection: [], playhead: 0, playing: false, mark: { in: null, out: null }, markers: [], lockedRows: state.lockedRows, sequences: [], seqId: null }
 }
 
 // export settings for the nest's video: the size and frame rate of its biggest, fastest video, high quality

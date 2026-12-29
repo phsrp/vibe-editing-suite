@@ -645,7 +645,7 @@ export function createRenderer(canvas) {
     let tA0
     let tB0
     try {
-      tA0 = bindPicture(0, texA, A.el, A.ver)
+      tA0 = A.el === 'under' ? bindUnder() : bindPicture(0, texA, A.el, A.ver)
       if (B) tB0 = bindPicture(1, texB, B.el, B.ver)
     } catch {
       return
@@ -678,6 +678,29 @@ export function createRenderer(canvas) {
       use(single, 0, sA, sA, tA, tA, [A.w, A.h], [A.w, A.h])
     }
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+  }
+  // Adjustment layers: their picture is everything drawn so far. A copy of it goes to unit 0 (smooth when it is scaled or blurred).
+  let underCopy = null
+  function bindUnder() {
+    const w = canvas.width
+    const h = canvas.height
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null)
+    gl.activeTexture(gl.TEXTURE0)
+    if (!underCopy || underCopy.w !== w || underCopy.h !== h) {
+      if (underCopy) gl.deleteTexture(underCopy.tex)
+      const tex = gl.createTexture()
+      gl.bindTexture(gl.TEXTURE_2D, tex)
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
+      gl.copyTexImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 0, 0, w, h, 0)
+      underCopy = { tex, w, h }
+    } else {
+      gl.bindTexture(gl.TEXTURE_2D, underCopy.tex)
+      gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, w, h)
+    }
+    return underCopy.tex
   }
   // a copy of the picture drawn so far (the canvas) in a texture of its own, for the blend modes
   let dstCopy = null

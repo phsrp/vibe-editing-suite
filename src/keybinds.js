@@ -37,6 +37,7 @@ export const ACTIONS = [
   { group: 'Clips', id: 'ungroup', label: 'Ungroup selected / detach audio', def: 'Ctrl+Shift+G' },
   { group: 'Clips', id: 'nest', label: 'Nest the selected clips (make them one clip)', def: 'Alt+N' },
   { group: 'Adding', id: 'text', label: 'Add text / a title at the playhead', def: 'T' },
+  { group: 'Adding', id: 'shape', label: 'Add a shape or sticker', def: 'Shift+T' },
   { group: 'Adding', id: 'record', label: 'Record a voice-over (press again to stop)', def: 'R' },
   { group: 'Adding', id: 'marker', label: 'Put a marker at the playhead', def: 'M' },
   { group: 'Timeline view', id: 'snap', label: 'Turn snapping on / off', def: 'N' },

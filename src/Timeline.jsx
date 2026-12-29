@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { keyTimes } from './motion.js'
 import Icon from './Icon.jsx'
+import { isMade, madeKind, madeName, overlayTrans } from './made.js'
 import Wave from './Wave.jsx'
 import VolumeEdit from './VolumeEdit.jsx'
 import MiniMap from './MiniMap.jsx'
@@ -21,7 +22,7 @@ const groupColor = (g) => {
 
 // The left part of a row: a grip to drag the row up or down, the name (double-click to rename) and,
 // for audio rows, mute. (The volume belongs to each audio clip: select it and use the inspector.)
-function RowLabel({ name, sub, mute, onMute, onRemove, onRename, onGrip, locked, hidden, onLock, onHide, rowKey, onResize, onResetH }) {
+function RowLabel({ name, sub, mute, onMute, mono, onMono, onRemove, onRename, onGrip, locked, hidden, onLock, onHide, rowKey, onResize, onResetH }) {
   const [edit, setEdit] = useState(false)
   const done = (v) => {
     setEdit(false)
@@ -49,6 +50,11 @@ function RowLabel({ name, sub, mute, onMute, onRemove, onRename, onGrip, locked,
         {onMute && (
           <button className={'mini' + (mute ? ' on' : '')} title={mute ? 'Unmute' : 'Mute'} onClick={onMute}>
             <Icon name={mute ? 'mute' : 'volume'} size={13} />
+          </button>
+        )}
+        {onMono && (
+          <button className={'mini' + (mono ? ' on' : '')} title={mono ? 'Mono: left and right are mixed into one. Click to go back to stereo (the original stereo is always kept).' : 'Stereo. Click to make this track mono (left and right mixed into one, the same on both sides)'} onClick={onMono}>
+            <Icon name={mono ? 'mono' : 'stereo'} size={13} />
           </button>
         )}
         {onHide && (
@@ -923,7 +929,7 @@ export default function Timeline({ onCaptions, height, state, dispatch, zoom, se
               </div>
             ))}
           {clips.map((c) => {
-            const m = c.text ? { type: 'text', name: c.text.content, thumb: null } : mediaOf(c)
+            const m = isMade(c) ? { type: madeKind(c), name: madeName(c), thumb: null } : mediaOf(c)
             if (!m) return null
             const dragging = drag && drag.ids.has(c.id)
             const nAtt = m.type === 'video' ? (m.audioStreams || []).filter((_, n) => hasAttached(c, m, n)).length : 0
@@ -986,7 +992,7 @@ export default function Timeline({ onCaptions, height, state, dispatch, zoom, se
             {oclips
               .filter((c) => c.trackId === tr.id)
               .map((c) => {
-                const m = c.text ? { type: 'text', name: c.text.content, thumb: null } : mediaOf(c)
+                const m = isMade(c) ? { type: madeKind(c), name: madeName(c), thumb: null } : mediaOf(c)
                 if (!m) return null
                 return (
                   <div
@@ -1008,6 +1014,15 @@ export default function Timeline({ onCaptions, height, state, dispatch, zoom, se
                       .map((t) => (
                         <div key={t.toFixed(3)} className="kf" style={{ left: (tlOf(c, t) - c.start) * zoom }} onPointerDown={(e) => startKfDrag(e, c, t)} title="Keyframe: click to jump to it, drag to move it" />
                       ))}
+                    {(() => {
+                      const tr2 = c.adjust ? {} : overlayTrans(c, oclips)
+                      return (
+                        <>
+                          {tr2.in && <div className="tr-zone" style={{ width: tr2.in.d * zoom }} title={tr2.in.name}><span>{tr2.in.d * zoom > 40 ? tr2.in.name : '•'}</span></div>}
+                          {tr2.out && <div className="tr-zone out" style={{ width: tr2.out.d * zoom }} title={tr2.out.name}><span>{tr2.out.d * zoom > 40 ? tr2.out.name : '•'}</span></div>}
+                        </>
+                      )
+                    })()}
                     {maskBar(c)}
                     <div className="handle left" onPointerDown={(e) => startTrimOverlay(e, c, 'in')} />
                     <span className="clip-name">{c.groupId && <Icon name="link" size={11} />}{m.name}</span>
@@ -1032,6 +1047,8 @@ export default function Timeline({ onCaptions, height, state, dispatch, zoom, se
           name={st.name || streamName(n)}
           mute={st.mute}
           onMute={() => dispatch({ type: 'setStream', n, patch: { mute: !st.mute } })}
+          mono={!!st.mono}
+          onMono={() => dispatch({ type: 'setStream', n, patch: { mono: !st.mono } })}
           onRename={(name) => dispatch({ type: 'renameRow', key, name })}
           onGrip={(e) => startRowDrag(e, key)}
           {...rowFlags(key)}
@@ -1089,6 +1106,8 @@ export default function Timeline({ onCaptions, height, state, dispatch, zoom, se
           name={t.name}
           mute={t.mute}
           onMute={() => dispatch({ type: 'setTrack', id: t.id, patch: { mute: !t.mute } })}
+          mono={!!t.mono}
+          onMono={() => dispatch({ type: 'setTrack', id: t.id, patch: { mono: !t.mono } })}
           onRemove={() => dispatch({ type: 'removeAudioTrack', id: t.id })}
           onRename={(name) => dispatch({ type: 'renameRow', key, name })}
           onGrip={(e) => startRowDrag(e, key)}

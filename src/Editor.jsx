@@ -3,7 +3,11 @@ import { makeNest, updateNest } from './nest.js'
 import Meter from './Meter.jsx'
 import { MenuBar, ContextMenu } from './Menu.jsx'
 import SourceDialog from './SourceDialog.jsx'
-import { reducer, initialState, layout, projectDuration, fmtTime, toUrl, copySelection, srcAt, ASPECTS, uid, markRange, sourceRange, canGroup, canUngroup, hasClipboard, soleVideoClip } from './state.js'
+import { reducer, initialState, layout, projectDuration, fmtTime, toUrl, copySelection, srcAt, ASPECTS, uid, markRange, sourceRange, canGroup, canUngroup, hasClipboard, soleVideoClip, crossfadePair } from './state.js'
+import { seqList, seqOpen } from './sequences.js'
+import SeqTabs from './SeqTabs.jsx'
+import { ShapePicker } from './LookPanels.jsx'
+import { DetectDialog, CameraDialog } from './HelperDialogs.jsx'
 import Preview from './Preview.jsx'
 import Timeline from './Timeline.jsx'
 import KeybindDialog from './KeybindDialog.jsx'
@@ -243,7 +247,7 @@ export default function Editor({ tabId, active, initial, binds, setBinds, onMeta
     setBusy(true)
     try {
       const r = await restore(json)
-      dispatch({ type: 'loadProject', media: r.media, clips: r.clips, audioClips: r.audioClips, audioTracks: r.audioTracks, streamSettings: r.streamSettings, transcripts: r.transcripts, overlayClips: r.overlayClips, videoTracks: r.videoTracks, mainName: r.mainName, rowOrder: r.rowOrder, markers: r.markers, lockedRows: r.lockedRows, hiddenRows: r.hiddenRows, aspect: r.aspect, rowH: r.rowH, mark: r.mark })
+      dispatch({ type: 'loadProject', ...r })
       setProjectPath(file)
       // a project opened from a file starts "clean"; one restored from autosave still needs saving
       savedJson.current = file || (initial && initial.nestOf) ? serialize(r) : serialize(initialState)
@@ -272,7 +276,7 @@ export default function Editor({ tabId, active, initial, binds, setBinds, onMeta
     setBusy(true)
     try {
       const r = await restore(json)
-      dispatch({ type: 'loadProject', media: r.media, clips: r.clips, audioClips: r.audioClips, audioTracks: r.audioTracks, streamSettings: r.streamSettings, transcripts: r.transcripts, overlayClips: r.overlayClips, videoTracks: r.videoTracks, mainName: r.mainName, rowOrder: r.rowOrder, markers: r.markers, lockedRows: r.lockedRows, hiddenRows: r.hiddenRows, aspect: r.aspect, rowH: r.rowH, mark: r.mark })
+      dispatch({ type: 'loadProject', ...r })
       extractPending(r.pending)
       setShowHistory(false)
       flash('Older version restored. Save to keep it.')
@@ -348,6 +352,16 @@ export default function Editor({ tabId, active, initial, binds, setBinds, onMeta
       const typing = tag === 'TEXTAREA' || tag === 'SELECT' || (tag === 'INPUT' && !['range', 'checkbox', 'color', 'radio', 'button'].includes(e.target.type))
       if (showKeys || showSource || typing) return
       if (e.key && e.key.toLowerCase() === 'k' && !e.ctrlKey && !e.altKey) kDown.current = true
+      // 1 to 9: show that camera from here on (only over a clip made with Combine cameras)
+      if (/^[1-9]$/.test(e.key) && !e.ctrlKey && !e.altKey && !e.metaKey) {
+        const s = stateRef.current
+        const c = layout(s.clips).find((x) => x.cam && s.playhead >= x.start && s.playhead < x.start + x.dur)
+        if (c) {
+          e.preventDefault()
+          dispatch({ type: 'camSwitch', id: c.id, angle: +e.key - 1, t: s.playhead })
+          return
+        }
+      }
       const action = actionFor(binds, e)
       if (!action) return
       e.preventDefault()
@@ -357,6 +371,7 @@ export default function Editor({ tabId, active, initial, binds, setBinds, onMeta
         playPause: () => dispatch({ type: 'setPlaying', value: !state.playing }),
         delete: () => dispatch({ type: 'deleteSelection', keepGap: !rippleOn }),
         text: () => dispatch({ type: 'addText', t: state.playhead }),
+        shape: () => setShowShapes(true),
         record: () => startRecording(),
         copy: () => doCopy(),
         paste: () => dispatch({ type: 'paste', t: state.playhead }),
@@ -580,6 +595,9 @@ export default function Editor({ tabId, active, initial, binds, setBinds, onMeta
 
   const [showCaptions, setShowCaptions] = useState(false)
   const [showTranscript, setShowTranscript] = useState(false)
+  const [showShapes, setShowShapes] = useState(false)
+  const [detect, setDetect] = useState(null) // 'scenes' | 'beats'
+  const [showCams, setShowCams] = useState(false)
   // smooth preview copies of big videos are made in the background: show how far they are, use them once they exist
   const [proxyPct, setProxyPct] = useState({})
   useEffect(
@@ -640,6 +658,11 @@ export default function Editor({ tabId, active, initial, binds, setBinds, onMeta
   const soleClip = soleId && [...state.clips, ...state.overlayClips].find((c) => c.id === soleId)
   const soleMedia = soleClip && state.media.find((m) => m.id === soleClip.mediaId)
   const isNestTab = !!nestOf && !projectPath
+  const doCrossfade = () => {
+    const s = stateRef.current
+    const id = s.selection.find((x) => crossfadePair(s, x))
+    if (id) dispatch({ type: 'crossfadeAudio', id, dur: 1 })
+  }
   const act = {
     split: { label: 'Split at the playhead', keys: k('split'), run: () => dispatch({ type: 'split', t: stateRef.current.playhead }) },
     freeze: { label: 'Freeze frame', keys: k('freeze'), hint: 'Saves the frame under the playhead as a picture and puts it in', run: freezeFrame },
@@ -654,6 +677,9 @@ export default function Editor({ tabId, active, initial, binds, setBinds, onMeta
     colour: { label: 'Colour…', disabled: !(soleClip && soleMedia && soleMedia.type !== 'audio'), hint: 'Opens the Colour tab for this clip', run: () => onOpenColour(soleId) },
     exportSel: { label: 'Export the selected clips…', keys: k('exportSel'), disabled: !hasSel, run: () => onExport('selected') },
     text: { label: 'Text or title', keys: k('text'), run: () => dispatch({ type: 'addText', t: stateRef.current.playhead }) },
+    shape: { label: 'Shape or sticker…', keys: k('shape'), hint: 'Arrows, boxes, speech bubbles, progress bars, countdowns…', run: () => setShowShapes(true) },
+    adjust: { label: 'Adjustment layer', hint: 'Its effects and colours change everything under it (it covers the selected clips, or 5 seconds)', run: () => dispatch({ type: 'addAdjust', t: stateRef.current.playhead }) },
+    crossfade: { label: 'Crossfade with its neighbour', disabled: !state.selection.some((id) => crossfadePair(state, id)), hint: 'Two sounds that follow each other on a track run over into one another (1 second)', run: () => doCrossfade() },
     marker: { label: 'Marker', keys: k('marker'), run: () => dispatch({ type: 'addMarker', t: stateRef.current.playhead }) },
     addTrack: { label: 'Track…', run: () => tlApi.current && tlApi.current.addTrack() },
     markIn: { label: 'Mark In', keys: k('markIn'), run: () => dispatch({ type: 'setMark', which: 'in', t: stateRef.current.playhead }) },
@@ -705,18 +731,23 @@ export default function Editor({ tabId, active, initial, binds, setBinds, onMeta
     },
     {
       label: 'Clip',
-      items: [act.split, act.freeze, { sep: true }, act.group, act.ungroup, act.nest, act.openNest, { sep: true }, act.colour, { sep: true }, act.exportSel],
+      items: [act.split, act.freeze, { sep: true }, act.group, act.ungroup, act.nest, act.openNest, { sep: true }, act.colour, act.crossfade, { label: 'Find the cuts in a recording…', hint: 'Splits a clip wherever the shot changes', run: () => setDetect('scenes') }, { label: 'Combine cameras…', hint: 'For something filmed with several cameras: switch between them with 1 to 9', run: () => setShowCams(true) }, { sep: true }, act.exportSel],
     },
     {
       label: 'Add',
       items: [
         act.text,
+        act.shape,
+        act.adjust,
         { label: 'Captions from speech…', hint: 'The words in your video become text clips', run: () => setShowCaptions(true) },
         { label: 'Edit by text…', hint: 'Cut the video by deleting words (makes the captions first if needed)', run: () => setShowTranscript(true) },
         { label: rec ? 'Stop the voice-over' : 'Voice-over', keys: k('record'), run: startRecording },
         act.marker,
+        { label: 'Markers on the beat…', hint: 'Listens to the music and marks its beats', run: () => setDetect('beats') },
         { sep: true },
         act.addTrack,
+        { label: 'New timeline', hint: 'Another timeline in this project, with the same media', run: () => dispatch({ type: 'seqAdd' }) },
+        { label: 'Copy of this timeline', hint: 'To try something out and keep the original', run: () => dispatch({ type: 'seqAdd', copy: true, name: (seqList(state).find((q) => q.id === seqOpen(state)) || {}).name + ' copy' }) },
       ],
     },
     {
@@ -778,8 +809,8 @@ export default function Editor({ tabId, active, initial, binds, setBinds, onMeta
     if (!c) return []
     if (c.id && c.id.startsWith('gap:')) return [{ label: 'Close this gap', run: () => dispatch({ type: 'closeGap', id: c.id.slice(4) }) }]
     if (c.onRuler) return [act.markIn, act.markOut, act.clearMarks, { sep: true }, act.lift, act.extract, { sep: true }, { ...act.marker, label: 'Add a marker' }, act.fit]
-    if (c.id) return [act.split, act.del, { sep: true }, act.copy, act.duplicate, act.paste, { sep: true }, act.group, act.ungroup, act.nest, act.openNest, { sep: true }, act.colour, act.freeze, { sep: true }, act.exportSel]
-    return [act.paste, { sep: true }, { ...act.text, label: 'Add text' }, { ...act.marker, label: 'Add a marker' }, { ...act.addTrack, label: 'Add a track…' }, { sep: true }, act.fit]
+    if (c.id) return [act.split, act.del, { sep: true }, act.copy, act.duplicate, act.paste, { sep: true }, act.group, act.ungroup, act.nest, act.openNest, { sep: true }, act.colour, act.freeze, act.crossfade.disabled ? null : act.crossfade, { sep: true }, act.exportSel]
+    return [act.paste, { sep: true }, { ...act.text, label: 'Add text' }, { ...act.shape, label: 'Add a shape…' }, { ...act.marker, label: 'Add a marker' }, { ...act.addTrack, label: 'Add a track…' }, { sep: true }, act.fit]
   }
 
   return (
@@ -918,6 +949,7 @@ export default function Editor({ tabId, active, initial, binds, setBinds, onMeta
       </div>
 
       <div className="tl-split" onPointerDown={startResize} onDoubleClick={() => setTlHeight(340)} title="Drag up or down to make the timeline bigger or smaller (double-click to reset)" />
+      <SeqTabs state={state} dispatch={dispatch} />
       <div className="tl-wrap" style={{ height: tlHeight }}>
       <Timeline
         onCaptions={() => setShowCaptions(true)}
@@ -953,6 +985,9 @@ export default function Editor({ tabId, active, initial, binds, setBinds, onMeta
       }} />}
       {showKeys && <KeybindDialog binds={binds} setBinds={setBinds} onClose={() => setShowKeys(false)} />}
       {showCaptions && <CaptionDialog state={state} dispatch={dispatch} onClose={() => setShowCaptions(false)} onEditByText={() => { setShowCaptions(false); setShowTranscript(true) }} />}
+      {showShapes && <ShapePicker onClose={() => setShowShapes(false)} onPick={(p) => { setShowShapes(false); dispatch({ type: 'addText', shape: p.shape, y: p.y || 0, t: stateRef.current.playhead }) }} />}
+      {detect && <DetectDialog mode={detect} state={state} dispatch={dispatch} onClose={() => setDetect(null)} />}
+      {showCams && <CameraDialog state={state} dispatch={dispatch} onClose={() => setShowCams(false)} />}
       {showTranscript && <TranscriptDialog state={state} dispatch={dispatch} onClose={() => setShowTranscript(false)} />}
       {tour && active && (
         <Tour

@@ -1,8 +1,9 @@
 // Video export, renderer side. See electron/exporter.js for the overall approach.
-import { drawText, loadFont } from './textRender.js'
+import { isMade, drawMade, loadMade, overlayTrans, roomAfter, blankPicture } from './made.js'
+import { fxAt } from './effects.js'
 import { aspectRatio } from './state.js'
-import { speedOf, srcAt, tlOf, layout, overlayLayout, totalDuration, projectDuration, videoRowsBottomUp, hasAttached, streamCount, toUrl, streamAudioOf, audioClipVol, cleanActive } from './state.js'
-import { createRenderer } from './glRenderer.js'
+import { speedOf, srcAt, tlOf, rampOf, rampSpeed, layout, overlayLayout, totalDuration, projectDuration, videoRowsBottomUp, hasAttached, streamCount, toUrl, streamAudioOf, audioClipVol, cleanActive } from './state.js'
+import { createRenderer, BLEND_IDS } from './glRenderer.js'
 import { ensureLuts } from './luts.js'
 import { stabForExport, stabStrength } from './stabilize.js'
 import { evalTransform, evalWarp, hasTransform, keyTimes, PROPS } from './motion.js'
@@ -41,13 +42,31 @@ export function frameSize(res, state) {
 export const DEFAULT_BITRATE = { '720p': 6, '1080p': 12, '2K': 24, '4K': 50 }
 export const PRESETS = { fast: 'veryfast', balanced: 'medium', best: 'slow' }
 
-export const defaultSettings = { res: '1080p', fps: 30, codec: 'h264', bitrate: 12, speed: 'balanced', audioMode: 'mix', container: 'mp4', audioKbps: 192, encoder: 'cpu', outputKind: 'video', audioFormat: 'mp3', loudness: 'off', preset: 'custom' }
+export const defaultSettings = { res: '1080p', fps: 30, codec: 'h264', bitrate: 12, speed: 'balanced', audioMode: 'mix', container: 'mp4', audioKbps: 192, encoder: 'cpu', outputKind: 'video', audioFormat: 'mp3', loudness: 'off', preset: 'custom', gifFps: 15, gifWidth: 640, frameType: 'png', alphaType: 'prores' }
+
+// What kinds of file can be made (settings.outputKind), and the ending of the file for some settings.
+// video | audio | gif | frame (one picture) | alpha (a video with a see-through background)
+export const VIDEO_CODECS = [
+  { id: 'h264', label: 'H.264 (works everywhere)' },
+  { id: 'h265', label: 'H.265 / HEVC (smaller files, slower)' },
+  { id: 'prores', label: 'ProRes 422 HQ (for other editing programs, very big)' },
+  { id: 'vp9', label: 'VP9 / WebM (for web pages, slow)' },
+]
+export function extOf(s) {
+  if (s.outputKind === 'audio') return s.audioFormat || 'mp3'
+  if (s.outputKind === 'gif') return 'gif'
+  if (s.outputKind === 'frame') return s.frameType || 'png'
+  if (s.outputKind === 'alpha') return s.alphaType === 'vp9' ? 'webm' : 'mov'
+  if (s.codec === 'prores') return 'mov'
+  if (s.codec === 'vp9') return 'webm'
+  return s.container || 'mp4'
+}
 
 // A clip with keyframes is often only moving for part of its length. Where the keyframes leave the picture exactly as it is,
 // nothing has to be drawn and the piece can go straight from the file to the encoder, like a clip without effects.
 // Returns the parts of t0..t1 as [{t0, t1, still}], or null when the whole clip needs drawing (text, effects, a mask, a fixed move...).
 function moveParts(c, t0, t1) {
-  if (c.text) return null
+  if (isMade(c) || rampOf(c)) return null
   const tf = Object.fromEntries(Object.entries(c.tf || {}).filter(([k]) => !(c.anim && c.anim[k] && c.anim[k].length)))
   if (hasTransform({ ...c, anim: undefined, tf })) return null
   const atRest = (t) => {
@@ -67,12 +86,37 @@ function moveParts(c, t0, t1) {
   return parts
 }
 
+// A speed ramp as tempo changes for the sound: [seconds from the clip's in point, speed], only where it changes (FFmpeg
+// gets them as commands for atempo, see electron/exporter.js)
+function tempoOf(c) {
+  const ramp = rampOf(c)
+  if (!ramp) return undefined
+  const out = []
+  const len = c.out - c.in
+  const step = Math.max(0.02, len / 3000)
+  for (let s = 0; s <= len + 1e-9; s += step) {
+    const v = rampSpeed(ramp, c.in + s)
+    const last = out[out.length - 1]
+    if (!last || Math.abs(v / last[1] - 1) > 0.004) out.push([+s.toFixed(3), +v.toFixed(4)])
+  }
+  return out
+}
+
 // Cut the timeline into pieces: plain clip pieces (read by FFmpeg) and transition pieces (rendered here),
 // and work out the audio tracks. Frame counts come from rounding the piece boundaries, so the
 // pieces always add up to the exact length of the timeline.
 export function buildPlan(state, s) {
-  const [w, h] = frameSize(s.res, state)
-  const fps = s.fps
+  let [w, h] = frameSize(s.res, state)
+  let fps = s.fps
+  const alpha = s.outputKind === 'alpha' || (s.outputKind === 'frame' && !!s.frameAlpha) // nothing = see-through instead of black
+  const one = s.outputKind === 'frame' ? Math.max(0, Math.min(projectDuration(state) - 0.001, s.frameAt || 0)) : null // only the frame at this time
+  const drawAll = alpha || one != null // every piece goes through the effects renderer
+  if (s.outputKind === 'gif') {
+    fps = s.gifFps || 15
+    const even = (v) => Math.max(2, Math.round(v / 2) * 2)
+    const gw = even(Math.min(s.gifWidth || 640, 1920))
+    ;[w, h] = [gw, even(gw / aspectRatio(state))]
+  }
   const audioOnly = s.outputKind === 'audio' // render just the sound (MP3 / M4A / WAV)
   const lay = layout(state.clips)
   const hid = new Set(state.hiddenRows || []) // hidden rows are not exported
@@ -84,23 +128,36 @@ export function buildPlan(state, s) {
   const total = projectDuration(state)
 
   for (const c of [...lay, ...ovl]) {
-    if (c.text) continue
+    if (isMade(c)) continue
     const m = mediaOf(c.mediaId)
     if (!m || m.missing) throw new Error(`A source file is missing: ${m ? m.name : 'unknown'}. Reconnect it by re-importing, then try again.`)
   }
 
   // Where a clip's picture comes from for the project time span u0..u1: the file (a reversed clip uses a reversed
   // copy of its range, made before the export starts), where in that file to start, and the speed.
+  const BLANK = { isText: true, blank: true, file: 'blank' } // nothing: what an overlay clip comes in from or goes out to
+  // the clip before an overlay clip, playing on under it during a transition: until its file ends, then it stands still
+  const sideAfter = (p, u0, u1) => {
+    const sp = speedOf(p)
+    const last = p.start + p.dur + roomAfter(p, mediaOf(p.mediaId), sp) - 1 / fps
+    const longer = last > p.start + p.dur ? { ...p, out: p.out + (last - p.start - p.dur) * sp, dur: last - p.start } : p
+    const side = sideFor(longer, Math.min(u0, last), Math.max(Math.min(u1, last), Math.min(u0, last) + 1 / fps))
+    return { ...side, tl0: u0, tmax: last, still: Math.min(u0, last) !== u0 }
+  }
   const sideFor = (c, u0, u1) => {
-    if (c.text) return { text: c.text, isText: true, file: 'text', start: 0, speed: 1, tl0: u0, clip: c } // drawn, not read from a file
+    if (isMade(c)) return { isText: true, file: 'text', start: 0, speed: 1, tl0: u0, clip: c } // drawn, not read from a file
     const m = mediaOf(c.mediaId)
     const sp = speedOf(c)
     const rel = (u0 - c.start) * sp
     const isImage = m.type === 'image'
     if (c.reverse && !isImage) return { file: null, proxy: { file: m.path, from: c.in, to: c.out }, isImage, start: rel, speed: sp, tl0: u0, clip: c }
+    // a speed ramp: the frames are taken at normal speed and each output frame picks the one srcAt() says (see picture())
+    const ramp = !isImage && rampOf(c)
+    const start = ramp ? srcAt(c, u0) : c.in + rel
+    const rp = ramp ? { ramp: true, speed: 1, srcDur: Math.max(1 / fps, srcAt(c, u1) - start) } : { speed: sp }
     // a stabilised clip: its steadied copy (made before the export starts); start is moved to that copy's own time below
-    if (c.stab && !isImage) return { file: null, stab: { file: m.path, from: c.in, to: c.out, strength: stabStrength(c) }, isImage, start: c.in + rel, speed: sp, tl0: u0, clip: c }
-    return { file: m.path, isImage, start: c.in + rel, speed: sp, tl0: u0, clip: c }
+    if (c.stab && !isImage) return { file: null, stab: { file: m.path, from: c.in, to: c.out, strength: stabStrength(c) }, isImage, start, ...rp, tl0: u0, clip: c }
+    return { file: m.path, isImage, start, ...rp, tl0: u0, clip: c }
   }
 
   // main video, cut into pieces (a transition, a clip, or a clip with motion / warp)
@@ -118,7 +175,8 @@ export function buildPlan(state, s) {
     const t1 = c.start + c.dur - nextOv
     if (t1 - t0 > 1e-6) {
       // a clip with motion (position / scale / rotation / opacity), warp or effects must go through the effects renderer, and so must text (it is drawn)
-      if (hasTransform(c) || c.text) {
+      if (drawAll) raw.push({ kind: 'solo', t0, t1, clip: c })
+      else if (hasTransform(c) || isMade(c) || rampOf(c)) {
         for (const p of moveParts(c, t0, t1) || [{ t0, t1, still: false }]) raw.push({ kind: p.still ? 'clip' : 'solo', t0: p.t0, t1: p.t1, clip: c })
       } else raw.push({ kind: 'clip', t0, t1, clip: c })
     }
@@ -133,6 +191,9 @@ export function buildPlan(state, s) {
   for (const c of ovl) {
     cuts.add(c.start)
     cuts.add(c.start + c.dur)
+    const tr = c.adjust ? {} : overlayTrans(c, ovl)
+    if (tr.in) cuts.add(c.start + tr.in.d)
+    if (tr.out) cuts.add(c.start + c.dur - tr.out.d)
   }
   const subs = []
   for (const r of raw) {
@@ -145,8 +206,16 @@ export function buildPlan(state, s) {
 
   const segments = []
   let k = 0
-  for (const { r, u0, u1, over } of subs) {
-    const frames = Math.round(u1 * fps) - Math.round(u0 * fps)
+  for (const sub of subs) {
+    const { r, over } = sub
+    let { u0, u1 } = sub
+    let frames = Math.round(u1 * fps) - Math.round(u0 * fps)
+    if (one != null) {
+      if (one < u0 - 1e-9 || one >= u1) continue
+      u0 = one
+      u1 = one + 1e-4
+      frames = 1
+    }
     if (frames <= 0) continue
     const shift = u0 - r.t0
     const dur = u1 - u0
@@ -170,14 +239,23 @@ export function buildPlan(state, s) {
         if (main) layers.push(main)
       } else {
         const c = over.filter((x) => x.trackId === key.slice(2)).pop()
-        if (c) layers.push({ a: sideFor(c, u0, u1), b: null, name: null, p0: 0, p1: 1 })
+        if (!c) continue
+        const blend = BLEND_IDS[c.blend] || 0
+        const tr = c.adjust ? {} : overlayTrans(c, ovl)
+        const mid = (u0 + u1) / 2
+        const end = c.start + c.dur
+        if (tr.in && mid < c.start + tr.in.d) layers.push({ a: tr.in.prev ? sideAfter(tr.in.prev, u0, u1) : BLANK, b: sideFor(c, u0, u1), name: tr.in.name, p0: (u0 - c.start) / tr.in.d, p1: (u1 - c.start) / tr.in.d, blend })
+        else if (tr.out && mid > end - tr.out.d) layers.push({ a: sideFor(c, u0, u1), b: BLANK, name: tr.out.name, p0: 1 - (end - u0) / tr.out.d, p1: 1 - (end - u1) / tr.out.d, blend })
+        else layers.push({ a: sideFor(c, u0, u1), b: null, name: null, p0: 0, p1: 1, blend })
       }
     }
-    segments.push({ kind: 'gl', k: k++, frames, dur, layers })
-  }  if (audioOnly) segments.length = 0
+    segments.push({ kind: 'gl', k: k++, frames, dur: one != null ? 2 / fps : dur, layers })
+  }
+  if (audioOnly) segments.length = 0
   const totalFrames = audioOnly ? Math.round(total * fps) : segments.reduce((a, x) => a + x.frames, 0)
   // ---- audio tracks (muted tracks are left out)
   const audio = []
+  const silent = s.outputKind === 'gif' || s.outputKind === 'frame'
   for (let n = 0; n < streamCount(state); n++) {
     const st = { volume: 1, mute: false, ...state.streamSettings[n] }
     if (st.mute || st.volume <= 0 || hid.has('s:' + n)) continue
@@ -190,8 +268,8 @@ export function buildPlan(state, s) {
       const next = lay[i + 1]
       // the volume curve in seconds from the start of the clip on the timeline (it is kept in seconds of the file)
       const sp = speedOf(c)
-      const env = (own.env || []).map((k) => ({ t: (c.reverse ? c.out - k.t : k.t - c.in) / sp, v: k.v })).sort((p, q) => p.t - q.t)
-      clips.push({ file: m.path, stream: n, srcStart: c.in, srcDur: c.out - c.in, speed: sp, reverse: !!c.reverse, dur: c.dur, at: c.start, vol: st.volume * own.volume, clean: cleanActive(own.clean) ? own.clean : undefined, env, ufIn: own.fadeIn, ufOut: own.fadeOut, fadeIn: c.ov, fadeOut: next ? next.ov : 0 })
+      const env = (own.env || []).map((k) => ({ t: tlOf(c, k.t) - c.start, v: k.v })).sort((p, q) => p.t - q.t)
+      clips.push({ file: m.path, stream: n, srcStart: c.in, srcDur: c.out - c.in, speed: sp, tempo: tempoOf(c), mono: !!st.mono, reverse: !!c.reverse, dur: c.dur, at: c.start, vol: st.volume * own.volume, clean: cleanActive(own.clean) ? own.clean : undefined, env, ufIn: own.fadeIn, ufOut: own.fadeOut, fadeIn: c.ov, fadeOut: next ? next.ov : 0 })
     })
     if (clips.length) audio.push({ name: `Video audio ${n + 1}`, clips })
   }
@@ -205,7 +283,7 @@ export function buildPlan(state, s) {
       const own = audioClipVol(a)
       if (own.mute || own.volume <= 0) continue
       const env = (own.env || []).map((k) => ({ t: k.t - a.in, v: k.v })).sort((p, q) => p.t - q.t)
-      clips.push({ file: m.path, stream: a.stream != null ? a.stream : 0, srcStart: a.in, dur: a.out - a.in, at: a.start, vol: t.volume * own.volume, clean: cleanActive(own.clean) ? own.clean : undefined, env, ufIn: own.fadeIn, ufOut: own.fadeOut, fadeIn: 0, fadeOut: 0 })
+      clips.push({ file: m.path, stream: a.stream != null ? a.stream : 0, srcStart: a.in, dur: a.out - a.in, at: a.start, mono: !!t.mono, vol: t.volume * own.volume, clean: cleanActive(own.clean) ? own.clean : undefined, env, ufIn: own.fadeIn, ufOut: own.fadeOut, fadeIn: 0, fadeOut: 0 })
     }
     if (clips.length) audio.push({ name: t.name, clips })
   }
@@ -222,10 +300,13 @@ export function buildPlan(state, s) {
     encoder: s.encoder || 'cpu',
     speed: s.speed,
     audioOnly,
+    alpha,
+    kind: s.outputKind || 'video',
+    alphaType: s.alphaType || 'prores',
     audioFormat: s.audioFormat || 'mp3',
     loudness: s.loudness || 'off',
     segments,
-    audio,
+    audio: silent ? [] : audio,
     totalFrames,
     totalSec: totalFrames / fps,
   }
@@ -296,7 +377,7 @@ export async function runExport({ state, settings, transitions, outPath, onProgr
       // Frames come out of the graphics card as planar YUV 4:2:0 when the size allows it (1.5 bytes a pixel instead of 4, and the
       // encoder does not have to convert), and go to the encoder without waiting for each one to be taken: up to 3 are on their
       // way, each in its own buffer, in order.
-      const yuv = renderer.canYuv()
+      const yuv = !plan.alpha && renderer.canYuv()
       const ring = [0, 1, 2].map(() => new Uint8Array(yuv ? (w * h * 3) / 2 : w * h * 4))
       const flying = []
       const LOOK = 20 // frames decoded ahead, on other threads
@@ -314,14 +395,15 @@ export async function runExport({ state, settings, transitions, outPath, onProgr
         // The frames are taken from the file while the rendering goes on: it starts as soon as the first ones are there.
         for (const x of srcs) {
           x.dir = await window.api.exportExtractDir(`t${s.k}l${x.li}${x.which}`)
-          x.done = window.api.exportExtract({ name: `t${s.k}l${x.li}${x.which}`, file: x.side.file, isImage: x.side.isImage, start: x.side.start, dur: s.dur * (x.side.speed || 1), speed: x.side.speed || 1, fps, w, h, maxFrames: s.frames + 2, noPad: true }).then((info) => (x.info = info))
+          x.done = window.api.exportExtract({ name: `t${s.k}l${x.li}${x.which}`, file: x.side.file, isImage: x.side.isImage, start: x.side.start, dur: x.side.srcDur || s.dur * (x.side.speed || 1), speed: x.side.speed || 1, fps, w, h, maxFrames: x.side.ramp ? Math.ceil(x.side.srcDur * fps) + 2 : s.frames + 2, noPad: true }).then((info) => (x.info = info))
           x.done.catch(() => {})
         }
         if (cancelled) throw new Error('Export cancelled')
-        await window.api.exportSegBegin({ k: s.k, w, h, fps, yuv })
+        const still = plan.kind === 'frame'
+        if (!still) await window.api.exportSegBegin({ k: s.k, w, h, fps, yuv, alpha: plan.alpha })
         const cache = new Map()
         const textCvs = new Map()
-        for (const l of s.layers) for (const sd of [l.a, l.b]) if (sd && sd.isText) await loadFont(sd.clip.text)
+        for (const l of s.layers) for (const sd of [l.a, l.b]) if (sd && sd.isText && !sd.blank) await loadMade(sd.clip)
         // the picture of frame number i; a clip that ends early keeps showing its last frame
         const picture = async (x, i) => {
           for (;;) {
@@ -333,7 +415,10 @@ export async function runExport({ state, settings, transitions, outPath, onProgr
             await Promise.race([x.done, new Promise((res) => setTimeout(res, 15))])
           }
         }
-        const load = (x, i) => {
+        // which taken frame output frame i shows (a speed ramp repeats or skips frames)
+        const frameOf = (x, i) => (x.side.ramp ? Math.max(0, Math.floor((srcAt(x.side.clip, x.side.tl0 + i / fps) - x.side.start) * fps + 0.5)) : i)
+        const load = (x, i0) => {
+          const i = frameOf(x, i0)
           const ck = `${x.li}${x.which}${x.side.isImage ? 0 : i}`
           if (cache.has(ck)) return cache.get(ck)
           const p = picture(x, i)
@@ -355,7 +440,10 @@ export async function runExport({ state, settings, transitions, outPath, onProgr
           const imgOf = new Map(srcs.map((x, j) => [`${x.li}${x.which}`, imgs[j]]))
           // each clip's motion and warp at the source time of this frame
           const sideOf = (li, which, sd) => {
-            const ts = srcAt(sd.clip, sd.tl0 + i / fps)
+            if (sd.blank) return blankPicture()
+            const tl = Math.min(sd.tl0 + i / fps, sd.tmax ?? Infinity)
+            const ts = srcAt(sd.clip, tl)
+            if (sd.clip.adjust) return { el: 'under', w, h, tf: evalTransform(sd.clip, ts), warp: evalWarp(sd.clip, ts), fx: fxAt(sd.clip, ts), mask: maskAt(sd.clip, ts) }
             if (sd.isText) {
               const key = li + which
               let cv = textCvs.get(key)
@@ -365,11 +453,11 @@ export async function runExport({ state, settings, transitions, outPath, onProgr
                 cv.height = h
                 textCvs.set(key, cv)
               }
-              drawText(cv, sd.clip.text, sd.tl0 + i / fps - sd.clip.start, sd.clip.dur)
-              return { el: cv, w, h, tf: evalTransform(sd.clip, ts), warp: evalWarp(sd.clip, ts), fx: sd.clip.fx, mask: maskAt(sd.clip, ts) }
+              drawMade(cv, sd.clip, tl - sd.clip.start, sd.clip.dur)
+              return { el: cv, w, h, tf: evalTransform(sd.clip, ts), warp: evalWarp(sd.clip, ts), fx: fxAt(sd.clip, ts), mask: maskAt(sd.clip, ts) }
             }
             const img = imgOf.get(`${li}${which}`)
-            return { el: img, w: img.width, h: img.height, tf: evalTransform(sd.clip, ts), warp: evalWarp(sd.clip, ts), fx: sd.clip.fx, mask: maskAt(sd.clip, ts) }
+            return { el: img, w: img.width, h: img.height, tf: evalTransform(sd.clip, ts), warp: evalWarp(sd.clip, ts), fx: fxAt(sd.clip, ts), mask: maskAt(sd.clip, ts) }
           }
           renderer.renderLayers(
             s.layers.map((l, li) => ({
@@ -377,8 +465,20 @@ export async function runExport({ state, settings, transitions, outPath, onProgr
               B: l.b ? sideOf(li, 'b', l.b) : null,
               name: l.name,
               progress: l.p0 + (l.p1 - l.p0) * ((i + 0.5) / s.frames),
-            }))
+              blend: l.blend,
+            })),
+            plan.alpha ? [0, 0, 0, 0] : undefined
           )
+          if (still) {
+            // one frame as a picture: straight from the canvas to the file
+            const jpg = settings.frameType === 'jpg'
+            const blob = await new Promise((r) => canvas.toBlob(r, jpg ? 'image/jpeg' : 'image/png', 0.95))
+            if (onPreview) onPreview(canvas)
+            const saved = await window.api.saveImage({ data: await blob.arrayBuffer(), name: 'Frame', ext: jpg ? 'jpg' : 'png', file: outPath })
+            await Promise.all(srcs.map((x) => x.done))
+            onProgress({ pct: 100, label: 'Done' })
+            return saved || outPath
+          }
           if (onPreview && i % 3 === 0) onPreview(canvas)
           const slot = ring[i % ring.length]
           if (yuv) renderer.readYuv(slot)
@@ -386,7 +486,7 @@ export async function runExport({ state, settings, transitions, outPath, onProgr
           flying.push(window.api.exportFrame(slot))
           if (flying.length >= ring.length) await flying.shift()
           // (their memory goes back at once instead of when the browser gets round to it)
-          srcs.forEach((x, j) => !x.side.isImage && imgs[j].close())
+          srcs.forEach((x, j) => !x.side.isImage && (!x.side.ramp || frameOf(x, i + 1) !== frameOf(x, i)) && imgs[j].close())
           doneT++
           report(label)
         }

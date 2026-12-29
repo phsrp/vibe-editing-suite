@@ -71,7 +71,9 @@ export function ThemeSample({ theme, kind = 'video' }) {
             <div className="ts-tabs">
               <span className="on">Clip</span>
               <span>Look</span>
+              <span>Mask</span>
               <span>Audio</span>
+              <span>Sound</span>
             </div>
             <div className="ts-sect">Transform <i /></div>
             <div className="ts-row"><span>Scale</span><input type="range" defaultValue="60" tabIndex={-1} /></div>
@@ -80,6 +82,7 @@ export function ThemeSample({ theme, kind = 'video' }) {
           </div>
         )}
       </div>
+      {kind === 'video' && <div className="ts-seqs"><span className="on">Timeline 1</span><span>Timeline 2</span></div>}
       <div className={'ts-timeline' + (kind === 'video' ? ' has-meter' : '')}>
         {kind === 'video' ? (
           <>

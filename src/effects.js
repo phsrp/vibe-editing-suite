@@ -28,12 +28,57 @@ const num = (v, d) => (typeof v === 'number' && !Number.isNaN(v) ? v : d)
 
 export const hasCc = (cc) => !!cc && CC_SLIDERS.some((s) => num(cc[s.id], s.def) !== s.def)
 export function hasFx(clip) {
+  if (clip && clip.fxk && Object.values(clip.fxk).some((l) => l && l.length)) return true
   const fx = clip && clip.fx
   if (!fx) return false
   if (FX_SLIDERS.some((s) => num(fx[s.id], 0) !== 0)) return true
   if (fx.key && fx.key.on) return true
   if (fx.lut && fx.lut.file && (fx.lut.mix ?? 100) > 0) return true
   return hasCc(fx.cc)
+}
+
+// ---- animated effects: clip.fxk = { blur: [{t (SOURCE seconds), v}], 'cc.exposure': [...] } (keys of FX_KEYABLE)
+// Between two points the value eases smoothly; before the first / after the last it stays.
+export const FX_KEYABLE = [...FX_SLIDERS.map((s) => s.id), ...CC_SLIDERS.map((s) => 'cc.' + s.id)]
+export const fxDef = (prop) => {
+  const s = prop.startsWith('cc.') ? CC_SLIDERS.find((x) => 'cc.' + x.id === prop) : FX_SLIDERS.find((x) => x.id === prop)
+  return s || null
+}
+export function fxKeyValue(list, t) {
+  if (!list || !list.length) return null
+  if (t <= list[0].t) return list[0].v
+  for (let i = 1; i < list.length; i++) {
+    const b = list[i]
+    if (t <= b.t) {
+      const a = list[i - 1]
+      const u = b.t - a.t < 1e-9 ? 1 : (t - a.t) / (b.t - a.t)
+      const e = u * u * (3 - 2 * u)
+      return a.v + (b.v - a.v) * e
+    }
+  }
+  return list[list.length - 1].v
+}
+// the clip's effects at second ts of its file (the fixed values, with the animated ones filled in)
+export function fxAt(clip, ts) {
+  const keys = clip && clip.fxk
+  if (!keys) return clip && clip.fx
+  const fx = { ...(clip.fx || {}) }
+  for (const [prop, list] of Object.entries(keys)) {
+    const v = fxKeyValue(list, ts)
+    if (v == null) continue
+    if (prop.startsWith('cc.')) fx.cc = { ...(fx.cc || {}), [prop.slice(3)]: v }
+    else fx[prop] = v
+  }
+  return fx
+}
+// the value of one effect at second ts (animated or fixed)
+export function fxValue(clip, prop, ts) {
+  const list = clip.fxk && clip.fxk[prop]
+  if (list && list.length) return fxKeyValue(list, ts)
+  const d = fxDef(prop)
+  const fx = clip.fx || {}
+  const v = prop.startsWith('cc.') ? fx.cc && fx.cc[prop.slice(3)] : fx[prop]
+  return typeof v === 'number' ? v : d ? d.def : 0
 }
 
 const hex = (h) => {

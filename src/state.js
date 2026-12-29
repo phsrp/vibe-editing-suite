@@ -1,4 +1,9 @@
-import { TEXT_DEFAULTS } from './textRender.js'
+import { TEXT_DEFAULTS, HL_DEFAULTS } from './textRender.js'
+import { fxValue } from './effects.js'
+import { SHAPE_DEFAULTS } from './shapeRender.js'
+import { isMade } from './made.js'
+import { seqReduce, mapSequences } from './sequences.js'
+import { angleRange, sharedRange } from './multicam.js'
 import { MASK_DEFAULT, frameIndexAt } from './masks.js'
 import { evalTransform, evalProp, evalWarp, hasTransform, keyAt, PROPS, DEFAULTS, DEFAULT_EASE, KEY_EPS, WARP_ZERO } from './motion.js'
 
@@ -32,6 +37,9 @@ export const initialState = {
   lockedRows: [], // row keys that cannot be edited
   hiddenRows: [], // row keys that are switched off (video: not shown or exported, audio: silent)
   rowH: {}, // {[row key]: height in px} for tracks made taller or shorter (the rest use the default)
+  sequences: [], // more timelines in this project (see sequences.js); [] = just the one
+  seqId: null,
+  cams: [], // groups of cameras that filmed the same thing (see multicam.js)
   mark: { in: null, out: null }, // In and Out marks on the timeline (seconds; null = not set). Saved, not part of undo
   past: [],
   future: [],
@@ -48,17 +56,95 @@ export const initialState = {
 // overlaps the tail of the previous clip by `ov` seconds (limited by the clips' lengths).
 // Speed and reverse. A clip plays its source from `in` to `out` (seconds in the original file). With `speed`
 // the clip lasts (out - in) / speed on the timeline; with `reverse` it plays from `out` back to `in`.
-export const speedOf = (c) => (c && c.speed > 0 ? c.speed : 1)
+//
+// Speed ramp: clip.ramp = [{t (SOURCE seconds), v (speed 0.125..8)}] makes the speed change during the clip (straight lines
+// between the points, flat before the first and after the last). It is ignored on a reversed clip. With a ramp, speedOf()
+// is the AVERAGE speed (so lengths stay right everywhere), speedAt() the speed at one moment.
+export const RAMP_MIN = 0.125
+export const RAMP_MAX = 8
+export const rampOf = (c) => (c && !c.reverse && Array.isArray(c.ramp) && c.ramp.length ? c.ramp : null)
+export function rampSpeed(ramp, s) {
+  if (s <= ramp[0].t) return ramp[0].v
+  for (let i = 1; i < ramp.length; i++) {
+    const b = ramp[i]
+    if (s <= b.t) {
+      const a = ramp[i - 1]
+      return b.t - a.t < 1e-9 ? b.v : a.v + ((b.v - a.v) * (s - a.t)) / (b.t - a.t)
+    }
+  }
+  return ramp[ramp.length - 1].v
+}
+// table of (source second, seconds on the timeline from the clip's start); cached, the same ramp and range give the same table
+const rampTables = new Map()
+function rampTable(c) {
+  const key = c.in + '|' + c.out + '|' + JSON.stringify(c.ramp)
+  let tb = rampTables.get(key)
+  if (tb) return tb
+  const len = Math.max(1e-6, c.out - c.in)
+  const n = Math.max(64, Math.min(4000, Math.ceil(len * 40)))
+  const s = new Float64Array(n + 1)
+  const T = new Float64Array(n + 1)
+  for (let i = 0; i <= n; i++) {
+    s[i] = c.in + (len * i) / n
+    if (i) {
+      const a = 1 / rampSpeed(c.ramp, s[i - 1])
+      const b = 1 / rampSpeed(c.ramp, s[i])
+      T[i] = T[i - 1] + ((a + b) / 2) * (len / n)
+    }
+  }
+  tb = { s, T, total: T[n] }
+  if (rampTables.size > 400) rampTables.delete(rampTables.keys().next().value)
+  rampTables.set(key, tb)
+  return tb
+}
+export const speedOf = (c) => {
+  if (!c) return 1
+  if (rampOf(c)) return (c.out - c.in) / Math.max(1e-6, rampTable(c).total)
+  return c.speed > 0 ? c.speed : 1
+}
+// the speed at project time t (a ramped clip changes speed; others play at one speed)
+export function speedAt(c, t) {
+  return rampOf(c) ? rampSpeed(c.ramp, srcAt(c, t)) : speedOf(c)
+}
 // the second of the original file that is on screen at project time t
 export function srcAt(c, t) {
+  if (rampOf(c)) {
+    const tb = rampTable(c)
+    const rel = Math.max(0, Math.min(t - c.start, tb.total))
+    let lo = 0
+    let hi = tb.T.length - 1
+    while (hi - lo > 1) {
+      const mid = (lo + hi) >> 1
+      if (tb.T[mid] <= rel) lo = mid
+      else hi = mid
+    }
+    const span = tb.T[hi] - tb.T[lo]
+    return span < 1e-12 ? tb.s[lo] : tb.s[lo] + ((tb.s[hi] - tb.s[lo]) * (rel - tb.T[lo])) / span
+  }
   const sp = speedOf(c)
   const rel = Math.max(0, Math.min(t - c.start, (c.out - c.in) / sp)) * sp
   return c.reverse ? c.out - rel : c.in + rel
 }
 // the project time at which second s of the original file is on screen
 export function tlOf(c, s) {
+  if (rampOf(c)) {
+    const tb = rampTable(c)
+    const f = Math.max(0, Math.min(1, (s - c.in) / Math.max(1e-6, c.out - c.in))) * (tb.T.length - 1)
+    const i = Math.min(tb.T.length - 2, Math.floor(f))
+    return c.start + tb.T[i] + (tb.T[i + 1] - tb.T[i]) * (f - i)
+  }
   return c.start + (c.reverse ? c.out - s : s - c.in) / speedOf(c)
 }
+// Ready-made speed ramps, as [fraction of the clip, speed]
+export const RAMP_PRESETS = {
+  slowMiddle: { label: 'Slow motion in the middle', pts: [[0, 1], [0.3, 1], [0.42, 0.3], [0.58, 0.3], [0.7, 1], [1, 1]] },
+  fastMiddle: { label: 'Fast in the middle', pts: [[0, 1], [0.25, 1], [0.4, 4], [0.6, 4], [0.75, 1], [1, 1]] },
+  intoSlow: { label: 'Ease into slow motion', pts: [[0, 1], [0.45, 1], [0.65, 0.25], [1, 0.25]] },
+  speedUp: { label: 'Speed up', pts: [[0, 1], [1, 4]] },
+  slowDown: { label: 'Slow down', pts: [[0, 2], [1, 0.4]] },
+  hero: { label: 'Fast, slow, fast (hero moment)', pts: [[0, 3], [0.35, 3], [0.45, 0.25], [0.6, 0.25], [0.7, 3], [1, 3]] },
+}
+export const rampFromPreset = (c, id) => (RAMP_PRESETS[id] ? RAMP_PRESETS[id].pts.map(([f, v]) => ({ t: +(c.in + f * (c.out - c.in)).toFixed(4), v })) : null)
 // how long an item lasts on the timeline
 export const lenOf = (c) => (c.out - c.in) / speedOf(c)
 // splitting at project time t: which source range each half keeps (first = earlier on the timeline)
@@ -165,7 +251,7 @@ export function soleVideoClip(state) {
 
 // the size of a clip's picture: a text or paint layer is as big as the frame / its own canvas, other clips are their file
 export const clipPicture = (state, clip, ratio) =>
-  clip.text ? { width: ratio * 1000, height: 1000 } : clip.raster ? { width: clip.raster.w, height: clip.raster.h } : clip.paint ? { width: clip.paint.w, height: clip.paint.h } : state.media.find((m) => m.id === clip.mediaId)
+  isMade(clip) ? { width: ratio * 1000, height: 1000 } : clip.raster ? { width: clip.raster.w, height: clip.raster.h } : clip.paint ? { width: clip.paint.w, height: clip.paint.h } : state.media.find((m) => m.id === clip.mediaId)
 
 // the video rows, bottom layer first (what gets drawn first)
 export const videoRowsBottomUp = (state) => rowKeys(state).filter((k) => k === 'main' || k.startsWith('v:')).reverse()
@@ -225,14 +311,18 @@ const avFields = (c, n) => {
 const mergeAudio = (cur, patch) => {
   const { clean, ...rest } = patch
   const out = { ...cur, ...rest }
-  if (clean) out.clean = { ...(cur.clean || {}), ...clean }
+  if (clean) {
+    out.clean = { ...(cur.clean || {}), ...clean }
+    if (clean.eq) out.clean.eq = { ...((cur.clean && cur.clean.eq) || {}), ...clean.eq }
+    if (out.clean.gate === null) delete out.clean.gate
+  }
   // an empty curve / no fade is just not stored
   if ('env' in rest && (!rest.env || !rest.env.length)) delete out.env
   for (const k of ['fadeIn', 'fadeOut']) if (k in rest && !(rest[k] > 0)) delete out[k]
   return out
 }
 // is the clean-up of this clip switched on?
-export const cleanActive = (clean) => !!clean && (clean.nr > 0 || !!clean.rumble || !!clean.voice)
+export const cleanActive = (clean) => !!clean && (clean.nr > 0 || !!clean.rumble || !!clean.voice || clean.gate != null || clean.comp > 0 || (!!clean.eq && ['low', 'mid', 'high'].some((k) => Math.abs(+clean.eq[k] || 0) > 0.05)))
 // where a clip of length dur starting at s fits on a track (it moves to the end of whatever it would overlap)
 const nextFree = (clips, s, dur) => {
   for (const x of [...clips].sort((p, q) => p.start - q.start)) {
@@ -292,7 +382,7 @@ function cutRange(cur, t0, t1) {
       const hasLeft = c.start < t0 - EPS
       const hasRight = end > t1 + EPS
       // text is the same all the way through: it stays one clip, only shorter (two pieces would show the words twice)
-      if (c.text) {
+      if (isMade(c)) {
         touched.add(c.id)
         const len = (hasLeft ? t0 - c.start : 0) + (hasRight ? end - t1 : 0)
         return len > EPS ? [{ ...orig, start: hasLeft ? c.start : t0, out: orig.in + len * speedOf(c) }] : []
@@ -300,10 +390,15 @@ function cutRange(cur, t0, t1) {
       const a = srcAt(c, t0)
       const b = srcAt(c, t1)
       const out = []
-      if (hasLeft) out.push(noFade(c.reverse ? part(orig, a, orig.out) : part(orig, orig.in, a), hasRight ? 'fadeOut' : ''))
+      if (hasLeft) {
+        const l = noFade(c.reverse ? part(orig, a, orig.out) : part(orig, orig.in, a), hasRight ? 'fadeOut' : '')
+        if (hasRight && l.trOut) delete l.trOut
+        out.push(l)
+      }
       if (hasRight) {
         const r = c.reverse ? part(orig, orig.in, b) : part(orig, b, orig.out)
         const piece = { ...r, id: hasLeft ? uid() : orig.id, start: t0 }
+        if (hasLeft && piece.transition) delete piece.transition
         out.push(hasLeft ? noFade(piece, 'fadeIn') : piece)
       }
       return out
@@ -454,6 +549,7 @@ function shiftKeys(c, s) {
   const n = { ...c }
   if (c.anim) n.anim = Object.fromEntries(Object.entries(c.anim).map(([p, l]) => [p, mv(l)]))
   if (c.warp && c.warp.keys) n.warp = { ...c.warp, keys: mv(c.warp.keys) }
+  if (c.fxk) n.fxk = Object.fromEntries(Object.entries(c.fxk).map(([p, l]) => [p, mv(l)]))
   if (c.env) n.env = mv(c.env)
   if (c.av) n.av = Object.fromEntries(Object.entries(c.av).map(([k, v]) => [k, v && v.env ? { ...v, env: mv(v.env) } : v]))
   return n
@@ -555,6 +651,8 @@ function commit(state, patch) {
   return { ...state, ...patch, past: hist(state), future: [] }
 }
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v))
+// fx with one value set ('blur' or 'cc.exposure')
+const fxPatch = (fx, prop, v) => (prop.startsWith('cc.') ? { ...(fx || {}), cc: { ...((fx && fx.cc) || {}), [prop.slice(3)]: v } } : { ...(fx || {}), [prop]: v })
 // track heights on the timeline (px): video rows ('main', 'v:') and sound rows ('s:', 'a:')
 export const ROW_MIN = 28
 export const ROW_MAX = 260
@@ -734,7 +832,19 @@ function trackPlacer(state) {
     audioTracks = [...audioTracks, { id, name: nextAudioName(audioTracks), kind: 'free', volume: 1, mute: false, auto: true }]
     return id
   }
-  return { videoFree, video, audio, v, a, tracks: () => ({ videoTracks, audioTracks, rowOrder }) }
+  // a video track above all the others (under the captions), for something that must lie on top of everything
+  const top = (spans, newId) => {
+    const ids = rowKeys(cur()).filter((k) => k.startsWith('v:')).map((k) => k.slice(2))
+    const above = ids.filter((id) => videoTracks.find((t) => t.id === id).name !== 'Captions')
+    if (above[0] && rowKeys(cur()).indexOf('v:' + above[0]) < rowKeys(cur()).indexOf('main') && usableRow(state, 'v:' + above[0]) && fits(onVideo(above[0]), spans)) return above[0]
+    const id = newId || uid()
+    const keys = rowKeys(cur())
+    const caps = ids[0] && videoTracks.find((t) => t.id === ids[0]).name === 'Captions' && keys[0] === 'v:' + ids[0]
+    rowOrder = caps ? [keys[0], 'v:' + id, ...keys.slice(1)] : ['v:' + id, ...keys]
+    videoTracks = [...videoTracks, { id, name: nextVideoName(videoTracks, state.mainName), auto: true }]
+    return id
+  }
+  return { videoFree, video, audio, top, v, a, tracks: () => ({ videoTracks, audioTracks, rowOrder }) }
 }
 
 // Puts copies of the clipboard clips into the project. t = where (seconds), or null to put each copy right after the originals
@@ -827,6 +937,8 @@ export function reducer(state, a) {
         clips: state.clips.filter((c) => !gone(c)),
         overlayClips: state.overlayClips.filter((c) => !gone(c)),
         audioClips: state.audioClips.filter((c) => !gone(c)),
+        sequences: mapSequences(state, (list) => list.filter((c) => !gone(c))),
+        cams: state.cams.map((g) => ({ ...g, sound: g.sound && g.sound.mediaId === a.id ? null : g.sound })).filter((g) => !g.angles.some((x) => x.mediaId === a.id)),
         selection: [],
         past: [],
         future: [],
@@ -849,6 +961,9 @@ export function reducer(state, a) {
         rowOrder: a.rowOrder || [],
         aspect: a.aspect || '16:9',
         markers: a.markers || [],
+        sequences: a.sequences || [],
+        seqId: a.seqId || null,
+        cams: a.cams || [],
         lockedRows: a.lockedRows || [],
         hiddenRows: a.hiddenRows || [],
         rowH: a.rowH || {},
@@ -946,6 +1061,8 @@ export function reducer(state, a) {
         delete left.ov
         delete right.dur
         delete right.ov
+        delete left.trOut
+        delete right.transition
         const overlayClips = state.overlayClips.flatMap((x) => (x.id === ol.id ? [left, right] : [x]))
         let audioClips = state.audioClips
         if (ol.groupId) {
@@ -1217,20 +1334,28 @@ export function reducer(state, a) {
         if (c.warp && c.warp.keys && c.warp.keys.length) {
           out = { ...out, warp: { ...c.warp, keys: sortKeys(c.warp.keys.map((k) => (Math.abs(k.t - a.from) < KEY_EPS ? { ...k, t: a.to } : k))) } }
         }
+        if (c.fxk) out = { ...out, fxk: Object.fromEntries(Object.entries(c.fxk).map(([p, list]) => [p, sortKeys((list || []).map((k) => (Math.abs(k.t - a.from) < KEY_EPS ? { ...k, t: a.to } : k)))])) }
         return out
       }
       return { ...state, ...mapClips(state, f) }
     }    case 'setTransition': {
+      // (a clip on an upper track: `side: 'out'` is how it goes away, see overlayTrans in made.js)
+      const key = a.side === 'out' ? 'trOut' : 'transition'
       const clips = state.clips.map((c) => (c.id === a.id ? { ...c, transition: a.transition } : c))
-      return commit(state, { clips })
+      const overlayClips = state.overlayClips.map((c) => {
+        if (c.id !== a.id) return c
+        const n = { ...c, [key]: a.transition }
+        if (!a.transition) delete n[key]
+        return n
+      })
+      return commit(state, { clips, overlayClips })
     }
 
     // live slider updates (call 'checkpoint' first)
     case 'setTransitionDuration': {
-      const clips = state.clips.map((c) =>
-        c.id === a.id && c.transition ? { ...c, transition: { ...c.transition, duration: a.duration } } : c
-      )
-      return { ...state, clips }
+      const key = a.side === 'out' ? 'trOut' : 'transition'
+      const f = (c) => (c.id === a.id && c[key] ? { ...c, [key]: { ...c[key], duration: a.duration } } : c)
+      return { ...state, ...mapClips(state, f) }
     }
 
     // ---- group / ungroup
@@ -1421,7 +1546,7 @@ export function reducer(state, a) {
       const before = layout(state.clips)
       const c = before.find((x) => x.id === a.id)
       const m = c && state.media.find((x) => x.id === c.mediaId)
-      if (!c || (!m && !c.text) || !state.videoTracks.some((t) => t.id === a.trackId)) return state
+      if (!c || (!m && !isMade(c)) || !state.videoTracks.some((t) => t.id === a.trackId)) return state
       const start = Math.max(0, a.start || 0)
       const streams = ((m && m.audioStreams) || []).map((_, n) => n).filter((n) => hasAttached(c, m, n))
       const gid = c.groupId || (streams.length ? uid() : undefined)
@@ -1453,9 +1578,9 @@ export function reducer(state, a) {
     case 'overlayToMain': {
       const c = state.overlayClips.find((x) => x.id === a.id)
       const m = c && state.media.find((x) => x.id === c.mediaId)
-      if (!c || (!m && !c.text)) return state
+      if (!c || (!m && !isMade(c)) || c.adjust) return state
       const before = layout(state.clips)
-      const { trackId, start, ...keep } = c
+      const { trackId, start, trOut, blend, ...keep } = c
       const own = state.audioClips.filter((x) => x.origin === c.id)
       const gone = new Set(own.map((x) => x.id))
       // the group stays only if something else belongs to it
@@ -1502,7 +1627,7 @@ export function reducer(state, a) {
     case 'addText': {
       const start = Math.max(0, a.t || 0)
       const dur = a.dur || 3
-      const clip = { id: a.id || uid(), mediaId: null, in: 0, out: dur, text: { ...TEXT_DEFAULTS, ...(a.text || {}) } }
+      const clip = { id: a.id || uid(), mediaId: null, in: 0, out: dur, ...(a.shape ? { shape: { ...SHAPE_DEFAULTS, ...a.shape } } : { text: { ...TEXT_DEFAULTS, ...(a.text || {}) } }) }
       if (a.y) clip.tf = { ...DEFAULTS, y: a.y }
       const p = trackPlacer(state)
       if (!p.videoFree([[start, start + dur]])) {
@@ -1511,6 +1636,25 @@ export function reducer(state, a) {
       }
       const trackId = p.video([[start, start + dur]], null, a.trackId)
       return { ...commit(state, { overlayClips: [...state.overlayClips, { ...clip, trackId, start }] }), ...p.tracks(), selection: [clip.id] }
+    }
+    // An adjustment layer: a clip with no picture of its own. Its effects, colours, look, mask and opacity change everything under
+    // it. It covers the selected clips, or t .. t + dur (5 s), or the whole project (whole: true).
+    case 'addAdjust': {
+      const total = projectDuration(state)
+      let t0 = Math.max(0, a.t || 0)
+      let t1 = t0 + (a.dur || 5)
+      const picked = [...layout(state.clips), ...overlayLayout(state.overlayClips)].filter((c) => state.selection.includes(c.id))
+      if (a.whole && total > 0) {
+        t0 = 0
+        t1 = total
+      } else if (a.dur == null && picked.length) {
+        t0 = Math.min(...picked.map((c) => c.start))
+        t1 = Math.max(...picked.map((c) => c.start + c.dur))
+      }
+      const p = trackPlacer(state)
+      const trackId = p.top([[t0, t1]], a.trackId)
+      const clip = { id: a.id || uid(), mediaId: null, adjust: true, in: 0, out: t1 - t0, trackId, start: t0, ...(a.fx ? { fx: a.fx } : {}) }
+      return { ...commit(state, { overlayClips: [...state.overlayClips, clip] }), ...p.tracks(), selection: [clip.id] }
     }
     // Captions made from speech: one text clip per caption, on a track called "Captions" (made if needed).
     // items = [{start, dur, text}] in timeline seconds; style = one of TEXT_PRESETS ({text, y}); replace = remove the earlier captions first
@@ -1527,7 +1671,7 @@ export function reducer(state, a) {
       const style = a.style || {}
       const added = (a.items || [])
         .filter((i) => i.text && i.dur > 0.05)
-        .map((i) => ({ id: uid(), mediaId: null, trackId: tr.id, in: 0, out: i.dur, start: Math.max(0, i.start), caption: true, text: { ...TEXT_DEFAULTS, ...(style.text || {}), content: i.text }, tf: { ...DEFAULTS, y: style.y || 0 } }))
+        .map((i) => ({ id: uid(), mediaId: null, trackId: tr.id, in: 0, out: i.dur, start: Math.max(0, i.start), caption: true, text: { ...TEXT_DEFAULTS, ...(style.text || {}), ...(a.highlight && i.words ? { words: i.words, hl: { on: true, ...HL_DEFAULTS, ...(a.highlight === true ? {} : a.highlight) } } : {}), content: i.text }, tf: { ...DEFAULTS, y: style.y || 0 } }))
       if (!added.length && keep.length === state.overlayClips.length) return state
       return { ...commit(state, { overlayClips: [...keep, ...added] }), videoTracks, rowOrder, selection: added.map((c) => c.id) }
     }
@@ -1538,6 +1682,23 @@ export function reducer(state, a) {
         const text = { ...c.text }
         for (const [k, v] of Object.entries(a.patch)) text[k] = v && typeof v === 'object' && !Array.isArray(v) ? { ...(text[k] || {}), ...v } : v
         return { ...c, text }
+      }
+      return a.live ? { ...state, ...mapClips(state, f) } : commit(state, mapClips(state, f))
+    }
+    // all captions get the look of one of them (their words and times stay)
+    case 'captionStyle': {
+      const src = state.overlayClips.find((c) => c.id === a.from && c.text)
+      if (!src) return state
+      const { content, words, ...style } = src.text
+      return commit(state, { overlayClips: state.overlayClips.map((c) => (c.caption && c.text && c.id !== src.id ? { ...c, tf: src.tf, text: { ...style, content: c.text.content, ...(c.text.words ? { words: c.text.words } : {}) } } : c)) })
+    }
+    // change a shape clip: patch = {w: 40} / {fill: {color: '#fff'}}; live = while dragging a slider
+    case 'setShape': {
+      const f = (c) => {
+        if (c.id !== a.id || !c.shape) return c
+        const shape = { ...c.shape }
+        for (const [k, v] of Object.entries(a.patch)) shape[k] = v && typeof v === 'object' ? { ...(SHAPE_DEFAULTS[k] || {}), ...(shape[k] || {}), ...v } : v
+        return { ...c, shape }
       }
       return a.live ? { ...state, ...mapClips(state, f) } : commit(state, mapClips(state, f))
     }
@@ -1595,7 +1756,7 @@ export function reducer(state, a) {
     // copy can sit in front of the text that is on the tracks below it
     case 'maskCopyAbove': {
       const c = layout(state.clips).find((x) => x.id === a.id) || overlayLayout(state.overlayClips).find((x) => x.id === a.id)
-      if (!c || c.text) return state
+      if (!c || isMade(c)) return state
       const trackId = uid()
       const { start, dur, ov, transition, noAudio, origin, groupId, ...keep } = c
       const copy = { ...JSON.parse(JSON.stringify(keep)), id: uid(), trackId, start: c.start }
@@ -1620,8 +1781,43 @@ export function reducer(state, a) {
       }
       return a.live ? { ...state, ...mapClips(state, f) } : commit(state, mapClips(state, f))
     }
-    case 'resetFx': {
+    // animated effects (see fxAt in effects.js). setFxKey: put a point at source second t (or change the one there);
+    // toggleFxKey: add a point with the value it has now, or remove the point there; clearFxKeys: back to one fixed value
+    case 'setFxKey':
+    case 'toggleFxKey':
+    case 'clearFxKeys': {
       const f = (c) => {
+        if (c.id !== a.id) return c
+        const fxk = { ...(c.fxk || {}) }
+        const list = [...(fxk[a.prop] || [])]
+        const at = list.findIndex((k) => Math.abs(k.t - a.t) < KEY_EPS)
+        let fx = c.fx
+        if (a.type === 'clearFxKeys') {
+          // the value at the playhead stays as the fixed value
+          const v = a.t != null ? fxValue(c, a.prop, a.t) : null
+          delete fxk[a.prop]
+          if (v != null) fx = fxPatch(c.fx, a.prop, v)
+        } else if (a.type === 'toggleFxKey' && at >= 0) {
+          list.splice(at, 1)
+          if (list.length) fxk[a.prop] = list
+          else {
+            fx = fxPatch(c.fx, a.prop, fxValue(c, a.prop, a.t))
+            delete fxk[a.prop]
+          }
+        } else {
+          const v = a.type === 'toggleFxKey' ? fxValue(c, a.prop, a.t) : +a.v
+          if (at >= 0) list[at] = { ...list[at], v }
+          else list.push({ t: a.t, v })
+          fxk[a.prop] = sortKeys(list)
+        }
+        const out = { ...c, fx, fxk }
+        if (!Object.keys(fxk).length) delete out.fxk
+        return out
+      }
+      return a.live ? { ...state, ...mapClips(state, f) } : commit(state, mapClips(state, f))
+    }
+    case 'resetFx': {
+      const f0 = (c) => {
         if (c.id !== a.id || !c.fx) return c
         if (a.only === 'cc') return { ...c, fx: { ...c.fx, cc: undefined } }
         const { fx, ...rest } = c
@@ -1629,12 +1825,41 @@ export function reducer(state, a) {
         const keep = a.only === 'effects' ? Object.fromEntries(Object.entries({ cc: fx.cc, lut: fx.lut }).filter(([, v]) => v)) : {}
         return Object.keys(keep).length ? { ...rest, fx: keep } : rest
       }
+      // their animation goes too (colour animation only with the colour, effect animation only with the effects)
+      const f = (c) => {
+        const out = f0(c)
+        if (c.id !== a.id || !out.fxk || a.only === 'lut') return out
+        const fxk = Object.fromEntries(Object.entries(out.fxk).filter(([p]) => (a.only === 'cc' ? !p.startsWith('cc.') : a.only === 'effects' ? p.startsWith('cc.') : false)))
+        const { fxk: _drop, ...rest } = out
+        return Object.keys(fxk).length ? { ...rest, fxk } : rest
+      }
       return commit(state, mapClips(state, f))
     }
     // speed (1 = normal, 2 = twice as fast, 0.5 = slow motion) and reverse, for main and overlay clips
+    // a saved look: the effects, colours and blend mode, all at once (the animation of effects goes)
+    case 'applyLook': {
+      const f = (c) => {
+        if (c.id !== a.id) return c
+        const n = { ...c, fx: JSON.parse(JSON.stringify(a.fx || {})) }
+        delete n.fxk
+        if (state.overlayClips.includes(c)) {
+          if (a.blend && a.blend !== 'normal') n.blend = a.blend
+          else delete n.blend
+        }
+        return n
+      }
+      return commit(state, mapClips(state, f))
+    }
     case 'setSpeed': {
       const sp = clamp(+a.speed || 1, 0.1, 8)
-      const f = (c) => (c.id === a.id ? { ...c, speed: sp === 1 ? undefined : sp } : c)
+      // a fixed speed replaces a speed ramp
+      const f = (c) => (c.id === a.id ? { ...c, speed: sp === 1 ? undefined : sp, ramp: undefined } : c)
+      return a.live ? { ...state, ...mapClips(state, f) } : commit(state, mapClips(state, f))
+    }
+    // speed ramp: ramp = [{t (source seconds), v}] or null to remove it (see rampOf)
+    case 'setRamp': {
+      const ramp = Array.isArray(a.ramp) && a.ramp.length ? [...a.ramp].map((k) => ({ t: +k.t, v: clamp(+k.v || 1, RAMP_MIN, RAMP_MAX) })).sort((p, q) => p.t - q.t) : undefined
+      const f = (c) => (c.id === a.id ? { ...c, ramp, speed: undefined, reverse: ramp ? undefined : c.reverse } : c)
       return a.live ? { ...state, ...mapClips(state, f) } : commit(state, mapClips(state, f))
     }
     // ---- nesting (see nest.js). nestApply: the planned clips are taken out (their place stays) and one clip of the rendered
@@ -1662,7 +1887,7 @@ export function reducer(state, a) {
     case 'nestReplace': {
       const m = a.media
       const fix = (c) => (c.mediaId !== a.id ? c : { ...c, mediaId: m.id, in: Math.min(c.in, Math.max(0, m.duration - MIN_CLIP)), out: Math.min(c.out, m.duration) })
-      return { ...state, media: state.media.map((x) => (x.id === a.id ? m : x)), clips: state.clips.map(fix), overlayClips: state.overlayClips.map(fix), audioClips: state.audioClips.map(fix) }
+      return { ...state, sequences: mapSequences(state, (list) => list.map(fix)), media: state.media.map((x) => (x.id === a.id ? m : x)), clips: state.clips.map(fix), overlayClips: state.overlayClips.map(fix), audioClips: state.audioClips.map(fix) }
     }
     // the trim tools: set in / out / start of clips on any track (from trimEdit); live while dragging, 'checkpoint' first
     case 'setRanges': {
@@ -1683,7 +1908,7 @@ export function reducer(state, a) {
       return a.live ? { ...state, ...mapClips(state, f) } : commit(state, mapClips(state, f))
     }
     case 'setReverse': {
-      const f = (c) => (c.id === a.id ? { ...c, reverse: a.value ? true : undefined } : c)
+      const f = (c) => (c.id === a.id ? { ...c, reverse: a.value ? true : undefined, ramp: a.value ? undefined : c.ramp } : c)
       return commit(state, mapClips(state, f))
     }
 
@@ -1746,7 +1971,10 @@ export function reducer(state, a) {
         cur.overlayClips = overlayLayout(cur.overlayClips).flatMap(({ dur, ov, ...c }) => {
           if (!spoken.has(c.id)) return [c]
           const ws = wordsIn(after, c.start, c.start + dur)
-          return ws.length ? [{ ...c, text: { ...c.text, content: joinWords(ws) } }] : []
+          if (!ws.length) return []
+          const text = { ...c.text, content: joinWords(ws) }
+          if (text.words) text.words = ws.map((w) => ({ text: String(w.text).trim(), s: +(w.start - c.start).toFixed(3), e: +(w.end - c.start).toFixed(3) }))
+          return [{ ...c, text }]
         })
       }
       return {
@@ -1827,6 +2055,99 @@ export function reducer(state, a) {
       return ASPECTS.some((x) => x.id === a.aspect) ? { ...state, aspect: a.aspect } : state
 
     // ---- markers, locking, hiding, colour labels
+    // ---- time-savers (see timeSavers.js), each one undo step
+    // cut one clip at several project times (shot changes found by scene detection)
+    case 'splitClipAt': {
+      let st = state
+      let cur = a.id
+      for (const tt of [...a.times].sort((p, q) => p - q)) {
+        const before = st
+        st = reducer({ ...st, selection: [cur] }, { type: 'split', t: tt })
+        if (st !== before && st.selection.length === 1) cur = st.selection[0]
+      }
+      if (st === state) return state
+      return { ...st, past: hist(state), future: [], selection: [cur] }
+    }
+    // many markers at once (beats); replace = take away the markers with the same label first
+    case 'addMarkers': {
+      const keep = a.replace ? state.markers.filter((m) => m.label !== (a.label || '')) : state.markers
+      const add = a.times.map((tt) => ({ id: uid(), t: Math.max(0, tt), label: a.label || '' }))
+      return commit(state, { markers: [...keep, ...add].sort((x, y) => x.t - y.t) })
+    }
+    // volume curves for several sounds at once (auto-ducking): envs = [[selection id, env]]
+    case 'setEnvMany': {
+      let st = state
+      for (const [id, env] of a.envs) st = reducer(st, { type: 'setClipAudio', ids: [id], patch: { env }, live: true })
+      return commit(state, { clips: st.clips, audioClips: st.audioClips })
+    }
+    // the sound of two clips that follow each other on a track runs over from one into the other: both are made a little longer
+    // (as far as their files allow) and faded. a.id = the later clip, or either one of the two
+    case 'crossfadeAudio': {
+      const pair = crossfadePair(state, a.id)
+      if (!pair) return state
+      const [p, c] = pair
+      const want = Math.max(0.1, Math.min(10, a.dur || 1))
+      const end = p.start + p.out - p.in
+      const m = state.media.find((x) => x.id === p.mediaId)
+      const roomP = Math.max(0, ((m && m.duration) || p.out) - p.out)
+      const roomC = Math.min(c.in, c.start)
+      const need = Math.max(0, want - (end - c.start))
+      let ep = Math.min(need / 2, roomP)
+      const ec = Math.min(need - ep, roomC)
+      ep = Math.min(need - ec, roomP)
+      const over = end + ep - (c.start - ec)
+      // no spare sound on either side: fade down and up again around the cut
+      const fade = +Math.min(over > 0.08 ? over : want / 2, p.out + ep - p.in, c.out - c.in + ec).toFixed(3)
+      return commit(state, {
+        audioClips: state.audioClips.map((x) => (x.id === p.id ? { ...x, out: x.out + ep, fadeOut: fade } : x.id === c.id ? { ...x, in: x.in - ec, start: x.start - ec, fadeIn: fade } : x)),
+      })
+    }
+    // ---- several cameras (see multicam.js). cam = {name, angles, sound}: makes one clip of the first camera at the end of the
+    // main track, with the chosen sound under it
+    case 'camCreate': {
+      const cam = { ...a.cam, id: a.cam.id || uid() }
+      const [t0, t1] = sharedRange(cam, state.media)
+      if (!(t1 - t0 > 0.5)) return state
+      const first = cam.angles[0]
+      const m = state.media.find((x) => x.id === first.mediaId)
+      const gid = uid()
+      const clip = { id: a.clipId || uid(), mediaId: m.id, in: t0 - first.offset, out: t1 - first.offset, transition: null, noAudio: (m.audioStreams || []).map((_, i) => i), groupId: gid, cam: { id: cam.id, angle: 0 } }
+      const start = totalDuration(state.clips)
+      const p = trackPlacer(state)
+      const audioClips = [...state.audioClips]
+      if (cam.sound) audioClips.push({ id: uid(), mediaId: cam.sound.mediaId, ...(cam.sound.stream != null ? { stream: cam.sound.stream } : {}), trackId: p.audio(start, start + t1 - t0), in: t0 - cam.sound.offset, out: t1 - cam.sound.offset, start, groupId: gid })
+      return { ...commit(state, { clips: [...state.clips, clip], audioClips }), ...p.tracks(), cams: [...state.cams, cam], selection: [clip.id] }
+    }
+    // show another camera: from project time t on (the clip is cut there), or for the whole clip
+    case 'camSwitch': {
+      const lay = layout(state.clips)
+      const c = lay.find((x) => x.id === a.id)
+      const cam = c && c.cam && state.cams.find((g) => g.id === c.cam.id)
+      if (!cam || c.cam.angle === a.angle) return state
+      let st = state
+      let id = c.id
+      if (a.t != null && a.t > c.start + MIN_CLIP && a.t < c.start + c.dur - MIN_CLIP) {
+        st = reducer({ ...state, selection: [c.id] }, { type: 'split', t: a.t })
+        if (st.clips.length === state.clips.length) return state
+        id = st.selection[0]
+      }
+      const cur = st.clips.find((x) => x.id === id)
+      const r = angleRange(cam, cur, a.angle, state.media)
+      if (!r) return state
+      // its look comes from another clip of the same camera, if there is one
+      const same = state.clips.find((x) => x.cam && x.cam.id === cam.id && x.cam.angle === a.angle)
+      const { shift, ...patch } = r
+      const { fx, fxk, tf, anim, mask, warp, av, stab, ramp, speed, reverse, ...keep } = cur
+      const next = { ...keep, ...(speed ? { speed } : {}), ...(same && same.fx ? { fx: same.fx } : {}), ...(same && same.tf ? { tf: same.tf } : {}), ...patch }
+      return { ...st, clips: st.clips.map((x) => (x.id === id ? next : x)), past: hist(state), future: [], selection: [id] }
+    }
+    case 'camPatch':
+      return { ...state, cams: state.cams.map((g) => (g.id === a.id ? { ...g, ...a.patch } : g)) }
+    case 'seqAdd':
+    case 'seqSwitch':
+    case 'seqRename':
+    case 'seqRemove':
+      return seqReduce(state, a, initialState, uid)
     case 'addMarker': {
       const id = a.id || uid()
       return commit(state, { markers: [...state.markers, { id, t: Math.max(0, a.t), label: a.label || '' }].sort((x, y) => x.t - y.t) })
@@ -1892,6 +2213,8 @@ export function reducer(state, a) {
       return { ...state, selection: a.exact ? a.ids : expand(state, a.ids) }
 
     case 'setPlayhead':
+      // the playback clock's step from before the last jump (it had not seen the jump yet) must not undo that jump
+      if (a.seek != null && a.seek !== state.seekId) return state
       return {
         ...state,
         playhead: Math.max(0, a.t),
@@ -2101,6 +2424,19 @@ export function reducer(state, a) {
     default:
       return state
   }
+}
+
+// the two sound clips a crossfade would join: [earlier, later] on the same track, touching (or nearly), or null
+export function crossfadePair(state, id) {
+  const c = state.audioClips.find((x) => x.id === id)
+  if (!c) return null
+  const end = (x) => x.start + x.out - x.in
+  const near = (p, q) => p.id !== q.id && p.trackId === q.trackId && p.start < q.start && Math.abs(end(p) - q.start) < 0.3
+  const over = (p, q) => p.id !== q.id && p.trackId === q.trackId && p.start < q.start && end(p) >= q.start && end(p) < end(q)
+  const before = state.audioClips.find((x) => near(x, c)) || state.audioClips.find((x) => over(x, c))
+  if (before) return [before, c]
+  const after = state.audioClips.find((x) => near(c, x)) || state.audioClips.find((x) => over(c, x))
+  return after ? [c, after] : null
 }
 
 // Used to enable/disable the toolbar buttons: an action is possible if it would change something.

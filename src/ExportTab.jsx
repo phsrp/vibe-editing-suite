@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import Icon from './Icon.jsx'
 import { projectDuration, piecesOf, clipPieces, markRange } from './state.js'
-import { RESOLUTIONS, DEFAULT_BITRATE, defaultSettings, runExport, cancelExport, isExporting, frameSize } from './exporter.js'
+import { RESOLUTIONS, DEFAULT_BITRATE, defaultSettings, runExport, cancelExport, isExporting, frameSize, extOf, VIDEO_CODECS } from './exporter.js'
+import { addToQueue, removeFromQueue, clearFinished, runQueue, stopQueue, useQueue } from './exportQueue.js'
 
 const ENCODERS = [
   { id: 'nvenc', label: 'NVIDIA graphics card (NVENC)' },
@@ -152,25 +153,44 @@ export default function ExportTab({ active, ask, getProject, onStatus }) {
   const rangeOk = part.kind === 'marks' ? !!range && lengthOf(range) >= 0.5 : !range || (part.kind === 'custom' ? range[0][1] - range[0][0] >= 0.5 : lengthOf(range) >= 0.5)
   const duration = range ? lengthOf(range) : total
   const [rw, rh] = frameSize(s.res, state)
-  const audioOnly = s.outputKind === 'audio'
+  const kind = s.outputKind || 'video'
+  const audioOnly = kind === 'audio'
+  const isVideo = kind === 'video'
+  const oneFrame = kind === 'frame'
+  const plainCodec = s.codec === 'h264' || s.codec === 'h265'
+  const withSound = kind === 'video' || kind === 'audio' || kind === 'alpha'
+  const sized = audioOnly || (isVideo && s.codec !== 'prores') // the size of the file can be worked out
+  const queue = useQueue()
   const presetInfo = PRESET_LIST.find((p) => p.id === s.preset)
   const mb = audioOnly ? (s.audioKbps * duration) / 8 / 1000 : ((s.bitrate * 1000 + s.audioKbps) * duration) / 8 / 1000
   const sizeText = mb >= 1000 ? (mb / 1000).toFixed(1) + ' GB' : Math.round(mb) + ' MB' // from 1 GB up, show GB
   const empty = !state.clips.length && !state.overlayClips.length
 
+  // what will be exported, and where to: asks for the file. Returns null when there is nothing to do.
+  const prepare = async () => {
+    const snap = getProject()
+    setProject(snap)
+    const r = oneFrame ? null : partRange(part, snap.state)
+    if (r && lengthOf(r) < 0.5) return null
+    const settings = { ...s, encoder, frameAt: snap.state.playhead }
+    const ext = extOf(settings)
+    const file = await window.api.exportChooseOutput(`${snap.name || 'My video'}${oneFrame ? ' (frame)' : r ? ' (part)' : ''}.${ext}`, ext)
+    return file ? { state: r ? piecesOf(snap.state, r) : snap.state, settings, outPath: file } : null
+  }
+  const queueIt = async () => {
+    const p = await prepare()
+    if (p) addToQueue({ ...p, name: p.outPath.split(/[\\/]/).pop() })
+  }
+  const startQueue = () => runQueue().catch((e) => { setErr(e.message); setPhase('error') })
+
   const start = async () => {
     if (isExporting()) {
-      setErr('Another export is already running. Wait for it to finish, or cancel it first.')
+      setErr('Another export is already running. Wait for it to finish, or cancel it first. (You can still add this one to the queue.)')
       setPhase('error')
       return
     }
-    const snap = getProject()
-    setProject(snap)
-    const r = partRange(part, snap.state)
-    if (r && lengthOf(r) < 0.5) return
-    const ext = s.outputKind === 'audio' ? s.audioFormat : s.container
-    const file = await window.api.exportChooseOutput(`${snap.name || 'My video'}${r ? ' (part)' : ''}.${ext}`, ext)
-    if (!file) return
+    const job = await prepare()
+    if (!job) return
     setPhase('running')
     setErr('')
     setShown(null)
@@ -182,10 +202,8 @@ export default function ExportTab({ active, ask, getProject, onStatus }) {
     try {
       const transitions = await window.api.listTransitions()
       const result = await runExport({
-        state: r ? piecesOf(snap.state, r) : snap.state,
-        settings: { ...s, encoder },
+        ...job,
         transitions,
-        outPath: file,
         onCheck: setCheck,
         onProgress: (p) => {
           setProg(p)
@@ -201,6 +219,7 @@ export default function ExportTab({ active, ask, getProject, onStatus }) {
             cv.width = 640
             cv.height = 360
           }
+          cv.getContext('2d').clearRect(0, 0, cv.width, cv.height)
           cv.getContext('2d').drawImage(canvas, 0, 0, cv.width, cv.height)
         },
         onPreviewUrl: (url) => {
@@ -228,7 +247,7 @@ export default function ExportTab({ active, ask, getProject, onStatus }) {
   return (
     <div className="export-page" style={{ display: active ? undefined : 'none' }}>
       <div className="export-side">
-        <h2>Export video</h2>
+        <h2>Export</h2>
         <div className="exp-grid">
           <label>Preset</label>
           <select disabled={running} value={s.preset || 'custom'} onChange={(e) => applyPreset(e.target.value)}>
@@ -237,6 +256,19 @@ export default function ExportTab({ active, ask, getProject, onStatus }) {
             ))}
           </select>
 
+          <label>Make</label>
+          <select disabled={running} value={kind} onChange={(e) => set({ outputKind: e.target.value })}>
+            <option value="video">Video (picture and sound)</option>
+            <option value="audio">Sound only (audio file)</option>
+            <option value="gif">GIF (short, no sound)</option>
+            <option value="frame">One frame as a picture</option>
+            <option value="alpha">A see-through video</option>
+          </select>
+          {oneFrame && <div className="hint" style={{ gridColumn: '1 / -1' }}>The frame under the playhead in the editor: {clock(state.playhead)}.</div>}
+          {kind === 'alpha' && <div className="hint" style={{ gridColumn: '1 / -1' }}>Where nothing covers the frame, the video is see-through: for titles, stickers and green-screen clips to put over something in another program.</div>}
+
+          {!oneFrame && (
+            <>
           <label>Part to export</label>
           <select
             disabled={running}
@@ -267,14 +299,23 @@ export default function ExportTab({ active, ask, getProject, onStatus }) {
           )}
           {range && !rangeOk && <div className="hint warn" style={{ gridColumn: '1 / -1' }}>{part.kind === 'custom' ? 'The part must be at least half a second long, and "To" must come after "From".' : part.kind === 'marks' ? 'The marked part must be at least half a second long.' : 'The selected clips must be at least half a second long together.'}</div>}
           {part.kind === 'selected' && selSpan && selSpan.length > 1 && <div className="hint" style={{ gridColumn: '1 / -1' }}>The selected clips are joined one after the other; what lies between them is left out.</div>}
+            </>
+          )}
 
-          <label>Make</label>
-          <select disabled={running} value={s.outputKind || 'video'} onChange={(e) => set({ outputKind: e.target.value })}>
-            <option value="video">A video (picture and sound)</option>
-            <option value="audio">Sound only (audio file)</option>
-          </select>
-
-          {!audioOnly && (
+          {kind === 'gif' && (
+            <>
+              <label>Width</label>
+              <select disabled={running} value={s.gifWidth} onChange={(e) => set({ gifWidth: +e.target.value })}>
+                {[320, 480, 640, 800, 1080].map((w) => <option key={w} value={w}>{w} pixels{w === 640 ? ' (good)' : ''}</option>)}
+              </select>
+              <label>Frame rate</label>
+              <select disabled={running} value={s.gifFps} onChange={(e) => set({ gifFps: +e.target.value })}>
+                {[10, 15, 20, 25].map((f) => <option key={f} value={f}>{f} fps{f === 15 ? ' (good)' : ''}</option>)}
+              </select>
+              {duration > 20 && <div className="hint warn" style={{ gridColumn: '1 / -1' }}>GIFs get very big: {fmtDur(duration)} can be hundreds of megabytes. Pick a short part, or make a video instead.</div>}
+            </>
+          )}
+          {(isVideo || oneFrame || kind === 'alpha') && (
             <>
               <label>Resolution</label>
               <select disabled={running} value={s.res} onChange={(e) => set({ res: e.target.value, bitrate: DEFAULT_BITRATE[e.target.value] })}>
@@ -284,26 +325,58 @@ export default function ExportTab({ active, ask, getProject, onStatus }) {
                 })}
               </select>
 
-              <label>Frame rate</label>
-              <select disabled={running} value={s.fps} onChange={(e) => set({ fps: +e.target.value })}>
-                {[24, 30, 60].map((f) => (
-                  <option key={f} value={f}>{f} fps</option>
-                ))}
-              </select>
-
+              {oneFrame && (
+                <>
+                  <label>File type</label>
+                  <select disabled={running} value={s.frameType} onChange={(e) => set({ frameType: e.target.value })}>
+                    <option value="png">PNG (sharpest)</option>
+                    <option value="jpg">JPG (small)</option>
+                  </select>
+                  {s.frameType !== 'jpg' && <label className="chk" style={{ gridColumn: '1 / -1' }}><input type="checkbox" disabled={running} checked={!!s.frameAlpha} onChange={(e) => set({ frameAlpha: e.target.checked })} />See-through where nothing covers the frame</label>}
+                </>
+              )}
+              {!oneFrame && (
+                <>
+                  <label>Frame rate</label>
+                  <select disabled={running} value={s.fps} onChange={(e) => set({ fps: +e.target.value })}>
+                    {[24, 30, 60].map((f) => (
+                      <option key={f} value={f}>{f} fps</option>
+                    ))}
+                  </select>
+                </>
+              )}
+              {kind === 'alpha' && (
+                <>
+                  <label>Video format</label>
+                  <select disabled={running} value={s.alphaType} onChange={(e) => set({ alphaType: e.target.value })}>
+                    <option value="prores">ProRes 4444, MOV (editing programs, very big)</option>
+                    <option value="vp9">VP9, WebM (web pages, OBS; small, slow)</option>
+                  </select>
+                </>
+              )}
+            </>
+          )}
+          {isVideo && (
+            <>
               <label>Video format</label>
               <select disabled={running} value={s.codec} onChange={(e) => set({ codec: e.target.value })}>
-                <option value="h264">H.264 (works everywhere)</option>
-                <option value="h265">H.265 / HEVC (smaller files, slower)</option>
+                {VIDEO_CODECS.map((c) => <option key={c.id} value={c.id}>{c.label}</option>)}
               </select>
 
-              <label>File type</label>
-              <select disabled={running} value={s.container} onChange={(e) => set({ container: e.target.value })}>
-                <option value="mp4">MP4 (works everywhere)</option>
-                <option value="mkv">MKV (handles many audio tracks well)</option>
-                <option value="mov">MOV (Apple, editing programs)</option>
-              </select>
-
+              {plainCodec && (
+                <>
+                  <label>File type</label>
+                  <select disabled={running} value={s.container} onChange={(e) => set({ container: e.target.value })}>
+                    <option value="mp4">MP4 (works everywhere)</option>
+                    <option value="mkv">MKV (handles many audio tracks well)</option>
+                    <option value="mov">MOV (Apple, editing programs)</option>
+                  </select>
+                </>
+              )}
+            </>
+          )}
+          {isVideo && s.codec !== 'prores' && (
+            <>
               <label>Video bitrate: {s.bitrate} Mbps</label>
               <input disabled={running} type="range" min="1" max="100" step="1" value={Math.max(1, Math.min(100, s.bitrate))} onChange={(e) => set({ bitrate: +e.target.value })} />
 
@@ -313,6 +386,10 @@ export default function ExportTab({ active, ask, getProject, onStatus }) {
                 <option value="balanced">Balanced</option>
                 <option value="best">Best quality (slow)</option>
               </select>
+            </>
+          )}
+          {isVideo && plainCodec && (
+            <>
 
               <label>Encoder</label>
               <select disabled={running} value={encoder} onChange={(e) => set({ encoder: e.target.value })}>
@@ -335,6 +412,10 @@ export default function ExportTab({ active, ask, getProject, onStatus }) {
                   (a 2 minute video: about 9 minutes). Use a graphics card encoder (about 1 minute), or pick Balanced / H.264.
                 </div>
               )}
+            </>
+          )}
+          {isVideo && (
+            <>
               <label>Audio tracks</label>
               <select disabled={running} value={s.audioMode} onChange={(e) => set({ audioMode: e.target.value })}>
                 <option value="mix">Mix everything into one track</option>
@@ -354,7 +435,7 @@ export default function ExportTab({ active, ask, getProject, onStatus }) {
             </>
           )}
 
-          {!(audioOnly && s.audioFormat === 'wav') && (
+          {withSound && !(audioOnly && s.audioFormat === 'wav') && !(isVideo && s.codec === 'prores') && !(kind === 'alpha' && s.alphaType !== 'vp9') && (
             <>
               <label>Audio quality</label>
               <select disabled={running} value={s.audioKbps} onChange={(e) => set({ audioKbps: +e.target.value })}>
@@ -365,6 +446,8 @@ export default function ExportTab({ active, ask, getProject, onStatus }) {
             </>
           )}
 
+          {withSound && (
+            <>
           <label>Loudness</label>
           <select disabled={running || (!audioOnly && s.audioMode === 'separate')} value={s.loudness || 'off'} onChange={(e) => set({ loudness: e.target.value })} title="Make the whole sound as loud as streaming sites expect">
             <option value="off">Leave as it is</option>
@@ -372,11 +455,16 @@ export default function ExportTab({ active, ask, getProject, onStatus }) {
             <option value="-16">Normalise to -16 LUFS (podcasts, phones)</option>
             <option value="-23">Normalise to -23 LUFS (TV, broadcast)</option>
           </select>
+            </>
+          )}
         </div>
         {presetInfo && presetInfo.aspect && state.aspect !== presetInfo.aspect && (
           <div className="hint warn">This preset is made for {presetInfo.aspect} videos. Your project is {state.aspect}: change the shape next to the project name in the editor.</div>
         )}
-        {presetInfo && presetInfo.limitMB && <div className="hint left">The video bitrate was chosen so the file stays under {presetInfo.limitMB} MB for a {fmtDur(duration)} video.</div>}        <div className="hint left exp-info">
+        {presetInfo && presetInfo.limitMB && <div className="hint left">The video bitrate was chosen so the file stays under {presetInfo.limitMB} MB for a {fmtDur(duration)} video.</div>}
+        {isVideo && plainCodec && (
+          <>
+        <div className="hint left exp-info">
           <b>Graphics card encoding</b> is much faster for H.265 and somewhat faster for H.264, but needs a graphics card with a video encoder: an <b>NVIDIA</b> GeForce (GTX 600 or newer, or any RTX), an <b>AMD</b> Radeon (RX 400 or newer) or <b>Intel</b> built-in graphics (2nd generation Core or newer), with up-to-date drivers.
         </div>
         <div className="hint left exp-info">
@@ -387,8 +475,11 @@ export default function ExportTab({ active, ask, getProject, onStatus }) {
                 ? `Found on this PC: ${gpu.gpus.join(', ')}. ${gpu.available.length ? 'It can be used for exporting.' : 'None of them can be used for exporting here.'}`
                 : 'No graphics card was found on this PC.'}
           </b>
-        </div>        <div className="hint left exp-info">
-          {state.clips.length + state.overlayClips.length} clip{state.clips.length + state.overlayClips.length === 1 ? '' : 's'} · {range ? `${range.length > 1 ? 'the parts' : 'the part'} ${range.length > 1 ? piecesText(range) : 'from ' + piecesText(range)}, ` : ''}length {fmtDur(duration)} · about {sizeText} at {rw}×{rh}. Muted tracks are not included.
+        </div>
+          </>
+        )}
+        <div className="hint left exp-info">
+          {state.clips.length + state.overlayClips.length} clip{state.clips.length + state.overlayClips.length === 1 ? '' : 's'} · {range ? `${range.length > 1 ? 'the parts' : 'the part'} ${range.length > 1 ? piecesText(range) : 'from ' + piecesText(range)}, ` : ''}length {fmtDur(duration)} · {oneFrame ? `${rw}×${rh}` : kind === 'gif' ? `${s.gifWidth} pixels wide` : audioOnly ? `about ${sizeText}` : `${sized ? 'about ' + sizeText + ' ' : ''}at ${rw}×${rh}`}. Muted tracks are not included.
           {s.audioMode === 'separate' && ' Each audio track becomes its own audio stream in the file (switch between them in a player like VLC).'}
         </div>
         {phase === 'error' && <div className="exp-error">Export failed:<pre>{err}</pre></div>}
@@ -398,6 +489,9 @@ export default function ExportTab({ active, ask, getProject, onStatus }) {
               <Icon name="upload" size={16} /> {phase === 'done' ? 'Export again…' : 'Start export…'}
             </button>
           )}
+          <button className="big" onClick={queueIt} disabled={empty || !rangeOk} title="Put this export in a list, to run several one after the other. It uses the project as it is now.">
+            <Icon name="plus" size={16} /> Add to the queue…
+          </button>
           {running && (
             <button className="big" onClick={cancelExport}>Cancel export</button>
           )}
@@ -411,6 +505,25 @@ export default function ExportTab({ active, ask, getProject, onStatus }) {
       </div>
 
       <div className="export-main">
+        {queue.items.length > 0 && (
+          <div className="export-queue">
+            <div className="queue-head">
+              <b>Queue</b>
+              <span className="btn-row">
+                {queue.items.some((q) => !['waiting', 'running'].includes(q.status)) && <button className="mini wide" onClick={clearFinished}>Clear the finished ones</button>}
+                {queue.busy ? <button className="mini wide" onClick={stopQueue}>Stop</button> : <button className="primary" disabled={!queue.items.some((q) => q.status === 'waiting')} onClick={startQueue}><Icon name="play" size={12} fill /> Start the queue</button>}
+              </span>
+            </div>
+            {queue.items.map((q) => (
+              <div key={q.id} className={'queue-item ' + q.status}>
+                <span className="queue-name" title={q.outPath}>{q.name}</span>
+                <span className="queue-state">{q.status === 'waiting' ? 'Waiting' : q.status === 'running' ? `${q.pct.toFixed(0)}% ${q.label}` : q.status === 'done' ? (q.check && !q.check.ok ? 'Done, but it did not pass the check' : 'Done') : q.status === 'cancelled' ? 'Cancelled' : 'Failed: ' + q.error}</span>
+                {q.status === 'done' ? <button className="mini" onClick={() => window.api.exportReveal(q.result)} title="Show in folder"><Icon name="folder" size={12} /></button> : <button className="mini" onClick={() => removeFromQueue(q.id)} title={q.status === 'running' ? 'Cancel this one' : 'Take it off the list'}><Icon name="x" size={12} /></button>}
+                {q.status === 'running' && <div className="bar"><div className="bar-fill" style={{ width: q.pct + '%' }} /></div>}
+              </div>
+            ))}
+          </div>
+        )}
         <div className="export-view">
           <canvas ref={canvasRef} width="640" height="360" style={{ display: shown === 'canvas' ? 'block' : 'none' }} />
           {shown === 'image' && <img src={imgUrl} alt="" />}

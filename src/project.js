@@ -1,6 +1,7 @@
 // Project files: a .json holding the timeline and a list of the source files used.
 // Thumbnails and extracted audio are not stored; they are rebuilt when a project is opened.
 import { uid, reducer, initialState } from './state.js'
+import { SEQ_FIELDS } from './sequences.js'
 import { rasterDataUrl, rasterRestore, loadImageUrl } from './paint/raster.js'
 
 export function serialize(state) {
@@ -35,6 +36,10 @@ export function serialize(state) {
     hiddenRows: state.hiddenRows,
     rowH: state.rowH,
     mark: state.mark,
+    cams: state.cams && state.cams.length ? state.cams : undefined,
+    seqId: state.seqId || undefined,
+    // the other timelines of the project (without their undo history)
+    sequences: state.sequences && state.sequences.length ? state.sequences.map((q) => ({ id: q.id, name: q.name, data: q.data ? Object.fromEntries(SEQ_FIELDS.map((k) => [k, q.data[k]])) : null })) : undefined,
   })
 }
 
@@ -77,6 +82,9 @@ export async function restore(json) {
     hiddenRows: data.hiddenRows || [],
     rowH: data.rowH || {},
     mark: data.mark || { in: null, out: null },
+    cams: (data.cams || []).map((g) => ({ ...g, angles: remap(g.angles), sound: g.sound ? remap([g.sound])[0] : null })),
+    seqId: data.seqId || null,
+    sequences: (data.sequences || []).map((q) => (q.data ? { ...q, data: { ...Object.fromEntries(SEQ_FIELDS.map((k) => [k, initialState[k]])), ...q.data, clips: remap(q.data.clips || []), overlayClips: remap(q.data.overlayClips || []), audioClips: remap(q.data.audioClips || []), past: [], future: [], playhead: 0 } } : q)),
     audioTracks: data.audioTracks || [],
     streamSettings: data.streamSettings || {},
     // what was said in each video; their file ids may have changed when the files were read again

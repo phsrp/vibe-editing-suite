@@ -5,6 +5,7 @@ import { layout, overlayLayout, srcAt, toUrl, fmtTime, aspectRatio, previewSize,
 import { CC_SLIDERS, CC_DEFAULTS, CC_PRESETS } from './effects.js'
 import LutPicker from './LutPicker.jsx'
 import { onLutLoaded } from './luts.js'
+import { readPicture, drawScope, pictureStats } from './scopes.js'
 
 // The Colour tab: colour correction for one clip. You see the picture change here as you move the sliders,
 // but the clip in the editor (and the export) only changes when you press Apply.
@@ -24,6 +25,11 @@ export default function ColourTab({ active, getProject, clipId, dispatchProject,
   const rendererRef = useRef(null)
   const elRef = useRef(null)
   const drawRef = useRef(() => {})
+  const scopeRef = useRef(null)
+  const [scope, setScope] = useState(() => localStorage.getItem('vibe.scope') || 'waveform')
+  const scopeKind = useRef(scope)
+  scopeKind.current = scope
+  const [stats, setStats] = useState(null)
 
   // when this tab is shown again, look at the project as it is now (the clip may have changed)
   useEffect(() => {
@@ -45,6 +51,12 @@ export default function ColourTab({ active, getProject, clipId, dispatchProject,
       const h = el.videoHeight || el.naturalHeight
       if (!w) return
       r.render({ el, w, h, tf: null, fx: compare ? {} : { cc: draftRef.current, lut: lutRef.current || undefined } })
+      // the scopes measure the picture just drawn (read straight away, before the browser clears it)
+      if (scopeRef.current && scopeKind.current !== 'off') {
+        const img = readPicture(canvasRef.current)
+        drawScope(scopeRef.current, scopeKind.current, img)
+        setStats(pictureStats(img))
+      }
     }
     drawRef.current = draw
     if (media.type === 'video') {
@@ -83,7 +95,7 @@ export default function ColourTab({ active, getProject, clipId, dispatchProject,
     // draw straight away for sliders (the frame is already loaded)
     const draw = drawRef.current
     draw()
-  }, [draft, lut, compare, srcTime])
+  }, [draft, lut, compare, srcTime, scope])
   // a LUT file that was still loading: draw again once it is there
   useEffect(() => onLutLoaded(() => drawRef.current()), [])
 
@@ -161,6 +173,21 @@ export default function ColourTab({ active, getProject, clipId, dispatchProject,
           >
             Hold to compare with the original
           </button>
+          <div className="scope-box">
+            <div className="scope-tabs">
+              {[['waveform', 'Waveform'], ['vectorscope', 'Vectorscope'], ['histogram', 'Histogram'], ['off', 'Off']].map(([id, name]) => (
+                <button key={id} className={'mini' + (scope === id ? ' on' : '')} onClick={() => (setScope(id), localStorage.setItem('vibe.scope', id))}>{name}</button>
+              ))}
+            </div>
+            {scope !== 'off' && <canvas ref={scopeRef} className="scope-cv" width="320" height="180" title={scope === 'waveform' ? 'Brightness of every column of the picture: bottom = black (0), top = white (100)' : scope === 'vectorscope' ? 'Colours: further from the middle = more saturated. The orange line is where skin tones sit.' : 'How many pixels have each brightness, for red, green and blue'} />}
+            {scope !== 'off' && stats && (
+              <div className="scope-stats">
+                Brightness {stats.brightness} · range {stats.darkest} to {stats.brightest}
+                {stats.clippedWhites > 0.5 ? ` · ${stats.clippedWhites}% pure white` : ''}
+                {stats.crushedBlacks > 0.5 ? ` · ${stats.crushedBlacks}% pure black` : ''}
+              </div>
+            )}
+          </div>
           {media.type === 'video' && (
             <label className="colour-scrub">
               Frame {fmtTime(srcTime).slice(0, 8)}

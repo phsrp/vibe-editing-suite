@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import Icon from './Icon.jsx'
-import { TEXT_PRESETS } from './textRender.js'
+import { TEXT_PRESETS, HL_MODES, HL_DEFAULTS } from './textRender.js'
 import { makeCaptions, speechSources, toSrt, LANGUAGES } from './whisper.js'
 
 const MB = (n) => Math.round(n / 1048576)
@@ -22,6 +22,8 @@ export default function CaptionDialog({ state, dispatch, onClose, onEditByText }
   const [styleName, setStyleName] = useState('Subtitle')
   const [maxChars, setMaxChars] = useState(36)
   const [replace, setReplace] = useState(true)
+  const [hlMode, setHlMode] = useState('') // word-by-word highlight ('' = off)
+  const [hlColor, setHlColor] = useState(HL_DEFAULTS.color)
   const [busy, setBusy] = useState(false)
   const [pct, setPct] = useState(0)
   const [msg, setMsg] = useState('')
@@ -47,7 +49,7 @@ export default function CaptionDialog({ state, dispatch, onClose, onEditByText }
     setPct(0)
     setMsg('Loading the speech model…')
     try {
-      const r = await makeCaptions({ state, dispatch, folder: status.folder, only, language: lang, maxChars, style: TEXT_PRESETS.find((p) => p.name === styleName), replace, onMessage: setMsg, onProgress: setPct })
+      const r = await makeCaptions({ state, dispatch, folder: status.folder, only, language: lang, maxChars, style: TEXT_PRESETS.find((p) => p.name === styleName), replace, highlight: hlMode ? { mode: hlMode, color: hlColor } : null, onMessage: setMsg, onProgress: setPct })
       if (r.count) setPct(1)
       setMsg(r.message)
     } catch (e) {
@@ -113,6 +115,16 @@ export default function CaptionDialog({ state, dispatch, onClose, onEditByText }
                 <option key={p.name} value={p.name}>{p.name}{p.name === 'Subtitle' ? ' (recommended)' : ''}</option>
               ))}
             </select>
+          </div>
+          <div className="mtop">
+            <span className="mlabel">Word by word</span>
+            <select value={hlMode} onChange={(e) => setHlMode(e.target.value)} title="Shows which word is being said. You can change it later in the Text tab.">
+              <option value="">Off</option>
+              {HL_MODES.map((m) => (
+                <option key={m.id} value={m.id}>{m.label}</option>
+              ))}
+            </select>
+            {hlMode && <input type="color" value={hlColor} onChange={(e) => setHlColor(e.target.value)} title="The colour of the word being said" />}
           </div>
           <div className="mrow">
             <div className="mtop"><span className="mlabel">Longest caption (letters)</span></div>

@@ -165,7 +165,7 @@ export function toCaptions(words, maxChars = 36, maxSeconds = 4.5) {
       // cut once this caption has its share of the letters (or the next word would go over the limit)
       const over = next && textOf([...line, next]).length > maxChars
       if (last || (made < n - 1 && (over || textOf(line).length >= target))) {
-        lines.push({ start: line[0].start, end: line[line.length - 1].end, text: textOf(line) })
+        lines.push({ start: line[0].start, end: line[line.length - 1].end, text: textOf(line), words: line.map((w) => ({ text: String(w.text).trim(), s: w.start, e: w.end })) })
         line = []
         made++
       }
@@ -176,12 +176,13 @@ export function toCaptions(words, maxChars = 36, maxSeconds = 4.5) {
     const next = lines[i + 1]
     let end = Math.max(l.end, l.start + 0.6)
     if (next) end = Math.min(end, Math.max(l.end, next.start - 0.02))
-    return { start: l.start, dur: Math.max(0.2, end - l.start), text: l.text }
+    // (each word's time from the start of its caption, for word-by-word highlighting)
+    return { start: l.start, dur: Math.max(0.2, end - l.start), text: l.text, words: l.words.map((w) => ({ text: w.text, s: +(w.s - l.start).toFixed(3), e: +(w.e - l.start).toFixed(3) })) }
   })
 }
 
 // Listens to the project and adds the captions. Returns {count, message}. Throws if the model cannot run.
-export async function makeCaptions({ state, dispatch, folder, only, language, maxChars = 36, style, replace, onMessage, onProgress }) {
+export async function makeCaptions({ state, dispatch, folder, only, language, maxChars = 36, style, replace, highlight, onMessage, onProgress }) {
   const sources = speechSources(state, only)
   if (!sources.length) return { count: 0, message: only ? 'Nothing selected has speech in it. Select a video clip (or its sound) first.' : 'No sound to listen to: the videos are silent or muted.' }
   await loadWhisper(folder)
@@ -199,7 +200,7 @@ export async function makeCaptions({ state, dispatch, folder, only, language, ma
   all.sort((a, b) => a.start - b.start)
   const items = toCaptions(all, maxChars)
   if (!items.length) return { count: 0, message: 'No speech was found.' }
-  dispatch({ type: 'addCaptions', items, style, replace })
+  dispatch({ type: 'addCaptions', items, style, replace, highlight })
   return { count: items.length, message: `Added ${items.length} captions on the "Captions" track. Click one on the timeline to fix a word or change its look.` }
 }
 

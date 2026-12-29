@@ -124,8 +124,9 @@ function buildFinal(plan, dir, info) {
     let head // how the piece starts: the input stream, or a movie source
     let pre
     if (s.kind === 'trans') {
-      head = script ? `movie=filename=${fq(path.join(dir, `seg_${s.k}.mp4`))}:streams=dv,tpad=stop=3:stop_mode=clone,` : `[${addInput('-i', path.join(dir, `seg_${s.k}.mp4`))}:v:0]`
-      pre = `setpts=PTS-STARTPTS,fps=${plan.fps},format=yuv420p`
+      const seg = path.join(dir, `seg_${s.k}.${plan.alpha ? 'mkv' : 'mp4'}`)
+      head = script ? `movie=filename=${fq(seg)}:streams=dv,tpad=stop=3:stop_mode=clone,` : `[${addInput('-i', seg)}:v:0]`
+      pre = `setpts=PTS-STARTPTS,fps=${plan.fps},format=${plan.alpha ? 'gbrap' : 'yuv420p'}`
     } else if (s.isImage) {
       // one picture, repeated for as long as the piece lasts
       head = script ? `movie=filename=${fq(s.file)}:streams=dv,loop=loop=-1:size=1,setpts=N/(${plan.fps}*TB),` : `[${addInput('-loop', '1', '-framerate', String(plan.fps), '-t', String(s.frames / plan.fps + 1), '-i', s.file)}:v:0]`
@@ -146,7 +147,12 @@ function buildFinal(plan, dir, info) {
   // the picture is also saved as a small preview image twice a second, which the Export tab shows while it works
   if (vlabels.length) {
     filters.push(`${vlabels.join('')}concat=n=${vlabels.length}:v=1:a=0[vcat]`)
-    filters.push('[vcat]split=2[vout][vprev]')
+    if (plan.kind === 'gif') {
+      // a palette of 256 colours made for this very video
+      filters.push('[vcat]split=3[vg1][vg2][vprev]')
+      filters.push('[vg1]palettegen=stats_mode=diff[pal]')
+      filters.push('[vg2][pal]paletteuse=dither=bayer:bayer_scale=4:diff_mode=rectangle[vout]')
+    } else filters.push('[vcat]split=2[vout][vprev]')
     filters.push('[vprev]fps=2,scale=640:-2[vpv]')
   }
 
@@ -166,11 +172,24 @@ function buildFinal(plan, dir, info) {
         chain = `[${i}:a:${c.stream}]`
       }
       chain += `${script ? ',' : ''}aformat=sample_rates=48000:channel_layouts=stereo,asetpts=PTS-STARTPTS`
+      // a mono track: left and right mixed into one, the same on both sides (the file itself stays stereo)
+      if (c.mono) chain += ',pan=stereo|c0=0.5*c0+0.5*c1|c1=0.5*c0+0.5*c1'
       const cc = cleanChain(c.clean, c.cleanNf) // noise reduction / rumble / voice preset of this clip
       if (cc) chain += ',' + cc
       if (c.reverse) chain += ',areverse'
       // speed: atempo only takes 0.5 to 2 at a time, so a bigger change is a chain of them
       let sp = c.speed || 1
+      if (c.tempo && c.tempo.length) {
+        // a speed ramp: three atempo filters (each takes 0.5..2, together 0.125..8) told the new speed whenever it changes;
+        // the command times are times of the sound going in, i.e. seconds from the clip's in point
+        const cmds = c.tempo.map(([s, v]) => {
+          const r = Math.cbrt(Math.max(0.125, Math.min(8, v))).toFixed(5)
+          return `${num(s)} atempo@r0 tempo ${r}, atempo@r1 tempo ${r}, atempo@r2 tempo ${r}`
+        })
+        const r0 = Math.cbrt(Math.max(0.125, Math.min(8, c.tempo[0][1]))).toFixed(5)
+        chain += `,asendcmd=c='${cmds.join(';')}',atempo@r0=${r0},atempo@r1=${r0},atempo@r2=${r0}`
+        sp = 1
+      }
       while (sp > 2) {
         chain += ',atempo=2'
         sp /= 2
@@ -183,15 +202,18 @@ function buildFinal(plan, dir, info) {
       chain += `,volume=${c.vol}`
       // the volume curve: piecewise straight lines between the keyframes (seconds from the start of the clip)
       if (c.env && c.env.length) {
-        const k = c.env.slice(0, 40).map((p) => ({ t: Math.max(0, +p.t.toFixed(3)), v: Math.max(0, Math.min(2, +p.v.toFixed(3))) }))
-        let expr = String(k[k.length - 1].v)
-        for (let i = k.length - 2; i >= 0; i--) {
+        // written as a flat sum of pieces (each one only counts inside its own stretch), so even the hundreds of points
+        // auto-ducking makes stay a simple expression
+        const k = c.env.slice(0, 2000).map((p) => ({ t: Math.max(0, +p.t.toFixed(3)), v: Math.max(0, Math.min(2, +p.v.toFixed(3))) }))
+        const terms = [`lt(t\,${k[0].t})*${k[0].v}`]
+        for (let i = 0; i < k.length - 1; i++) {
           const a = k[i]
           const b = k[i + 1]
-          const seg = b.t - a.t < 0.001 ? String(b.v) : `(${a.v}+(${(b.v - a.v).toFixed(4)})*(t-${a.t})/${(b.t - a.t).toFixed(4)})`
-          expr = `if(lt(t\,${b.t})\,${seg}\,${expr})`
+          if (b.t - a.t < 0.001) continue
+          terms.push(`gte(t\,${a.t})*lt(t\,${b.t})*(${a.v}+(${(b.v - a.v).toFixed(4)})*(t-${a.t})/${(b.t - a.t).toFixed(4)})`)
         }
-        chain += `,volume='if(lt(t\,${k[0].t})\,${k[0].v}\,${expr})':eval=frame`
+        terms.push(`gte(t\,${k[k.length - 1].t})*${k[k.length - 1].v}`)
+        chain += `,volume='${terms.join('+')}':eval=frame`
       }
       if (c.fadeIn > 0) chain += `,afade=t=in:st=0:d=${c.fadeIn}`
       if (c.fadeOut > 0) chain += `,afade=t=out:st=${Math.max(0, c.dur - c.fadeOut)}:d=${c.fadeOut}`
@@ -243,6 +265,17 @@ function buildFinal(plan, dir, info) {
     else args.push('-c:a', 'libmp3lame', '-b:a', kb, '-ar', '48000')
     args.push(plan.out)
     return args
+  }
+  const last = ['-map', '[vpv]', '-q:v', '6', '-update', '1', '-f', 'image2', '-pix_fmt', 'yuvj420p', path.join(dir, 'preview.jpg')]
+  if (plan.kind === 'gif') return [...args, '-c:v', 'gif', '-loop', '0', '-r', String(plan.fps), plan.out, ...last]
+  const webm = (plan.alpha && plan.alphaType === 'vp9') || (!plan.alpha && plan.codec === 'vp9')
+  const prores = !webm && (plan.alpha || plan.codec === 'prores')
+  if (webm || prores) {
+    if (prores) args.push('-c:v', 'prores_ks', '-profile:v', plan.alpha ? '4444' : '3', '-vendor', 'apl0', '-pix_fmt', plan.alpha ? 'yuva444p10le' : 'yuv422p10le', ...(plan.alpha ? ['-alpha_bits', '16'] : []))
+    else args.push('-c:v', 'libvpx-vp9', '-b:v', `${plan.bitrateMbps}M`, '-deadline', 'good', '-cpu-used', { fast: '5', balanced: '3', best: '1' }[plan.speed] || '3', '-row-mt', '1', '-pix_fmt', plan.alpha ? 'yuva420p' : 'yuv420p', ...(plan.alpha ? ['-auto-alt-ref', '0'] : []))
+    args.push('-r', String(plan.fps))
+    if (aouts.length) args.push(...(prores ? ['-c:a', 'pcm_s16le'] : ['-c:a', 'libopus', '-b:a', `${plan.audioKbps || 192}k`]), '-ar', '48000')
+    return [...args, plan.out, ...last]
   }
   // the video encoder: the processor (x264 / x265), or a graphics card (NVIDIA NVENC, AMD AMF, Intel Quick Sync)
   const hevc = plan.codec === 'h265'
@@ -304,7 +337,7 @@ function register({ ffmpegPath, getWindow }) {
 
   ipcMain.handle('export:chooseOutput', async (_e, name, ext) => {
     if (process.env.VIBE_SELFTEST && process.env.VIBE_TEST_OUT) return process.env.VIBE_TEST_OUT // developer self-test: no dialog
-    const kind = { mp4: 'MP4 video', mkv: 'MKV video', mov: 'MOV video', mp3: 'MP3 audio', m4a: 'M4A audio', wav: 'WAV audio' }[ext] || 'MP4 video'
+    const kind = { mp4: 'MP4 video', mkv: 'MKV video', mov: 'MOV video', webm: 'WebM video', gif: 'GIF', png: 'PNG picture', jpg: 'JPG picture', mp3: 'MP3 audio', m4a: 'M4A audio', wav: 'WAV audio' }[ext] || 'MP4 video'
     const r = await dialog.showSaveDialog(getWindow(), {
       title: 'Export video',
       defaultPath: name,
@@ -339,12 +372,15 @@ function register({ ffmpegPath, getWindow }) {
   })
 
   // Rendered transition frames arrive one at a time and are piped into an encoder.
-  ipcMain.handle('export:segBegin', (_e, { k, w, h, fps, yuv }) => {
-    const out = path.join(job.dir, `seg_${k}.mp4`)
+  ipcMain.handle('export:segBegin', (_e, { k, w, h, fps, yuv, alpha }) => {
+    const out = path.join(job.dir, `seg_${k}.${alpha ? 'mkv' : 'mp4'}`)
     const proc = track(
       spawn(
         ffmpegPath,
-        yuv
+        alpha
+          ? // see-through: kept without loss, with the alpha (the canvas has its colours multiplied by the alpha; that is undone)
+            ['-y', '-v', 'error', '-f', 'rawvideo', '-pix_fmt', 'rgba', '-s', `${w}x${h}`, '-r', String(fps), '-i', 'pipe:0', '-vf', 'vflip,format=gbrap,unpremultiply=inplace=1,format=bgra', '-c:v', 'ffv1', '-level', '3', '-pix_fmt', 'bgra', out]
+          : yuv
           ? // frames come as planar YUV from the graphics card, top row first
             ['-y', '-v', 'error', '-f', 'rawvideo', '-pix_fmt', 'yuv420p', '-s', `${w}x${h}`, '-r', String(fps), '-i', 'pipe:0', '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '12', '-pix_fmt', 'yuv420p', out]
           : ['-y', '-v', 'error', '-f', 'rawvideo', '-pix_fmt', 'rgba', '-s', `${w}x${h}`, '-r', String(fps), '-i', 'pipe:0', '-vf', 'vflip', '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '12', '-pix_fmt', 'yuv420p', out],

@@ -27,6 +27,34 @@ export const TEXT_DEFAULTS = {
   animDur: 0.4,
 }
 
+// word-by-word highlight of captions (text.words = [{text, s, e}] in seconds from the clip's start, text.hl = these)
+export const HL_DEFAULTS = { color: '#f6c177', mode: 'word' }
+export const HL_MODES = [
+  { id: 'word', label: 'Colour the word being said' },
+  { id: 'fill', label: 'Fill up word by word (karaoke)' },
+  { id: 'box', label: 'Box behind the word being said' },
+  { id: 'solo', label: 'One word at a time' },
+]
+// When each word of a text is said. Captions know it; other text (or a caption with words added or removed) spreads its words
+// over the clip, longer words taking longer.
+export function wordTimes(tx, dur) {
+  const tokens = String(tx.content).split(/\s+/).filter(Boolean)
+  if (tx.words && tx.words.length === tokens.length) return tx.words
+  const sum = tokens.reduce((n, w) => n + w.length + 1, 0) || 1
+  let at = 0
+  return tokens.map((w) => {
+    const s = (at / sum) * dur
+    at += w.length + 1
+    return { text: w, s, e: (at / sum) * dur }
+  })
+}
+// the word being said at second t: the last one that has started (-1 = none yet)
+const wordAt = (words, t) => {
+  let n = -1
+  for (let i = 0; i < words.length; i++) if (words[i].s <= t + 1e-6) n = i
+  return n
+}
+
 // ready-made looks: they set the text style and where the text sits (y in % of the frame, like the Position Y slider)
 export const TEXT_PRESETS = [
   { name: 'Title', text: { size: 12, bold: true, shadow: { on: true, color: '#000000', blur: 14 }, animIn: 'pop', animOut: 'fade' }, y: 0 },
@@ -98,7 +126,14 @@ export function drawText(cv, text, t, dur) {
   }
   if (alpha <= 0.001) return
 
+  const hl = tx.hl && tx.hl.on ? { ...HL_DEFAULTS, ...tx.hl } : null
+  const said = hl ? wordTimes(tx, dur) : null
+  const now = hl ? wordAt(said, t) : -1
   let shown = String(tx.content)
+  if (hl && hl.mode === 'solo') {
+    shown = now >= 0 ? String(tx.content).split(/\s+/).filter(Boolean)[now] || '' : ''
+    if (!shown) return
+  }
   if (chars < shown.length) shown = shown.slice(0, chars)
   const lines = wrapLines(ctx, shown, W * 0.88)
   const lh = px * 1.2
@@ -136,8 +171,28 @@ export function drawText(cv, text, t, dur) {
     ctx.restore()
   }
 
+  let nth = 0 // counts the words over all the lines
   lines.forEach((l, i) => {
     const y = -blockH / 2 + lh * i + lh / 2
+    // word-by-word highlight: where the coloured words of this line are
+    const marked = []
+    if (hl && hl.mode !== 'solo') {
+      const left = tx.align === 'left' ? x0 : tx.align === 'right' ? x0 - widths[i] : x0 - widths[i] / 2
+      const re = /\S+/g
+      let m
+      while ((m = re.exec(l))) {
+        const n = nth++
+        if (hl.mode === 'fill' ? n <= now : n === now) marked.push({ word: m[0], x: left + ctx.measureText(l.slice(0, m.index)).width, w: ctx.measureText(m[0]).width })
+      }
+      if (hl.mode === 'box')
+        for (const k of marked) {
+          const pad = px * 0.14
+          ctx.fillStyle = hl.color
+          ctx.beginPath()
+          ctx.roundRect(k.x - pad, y - px * 0.6, k.w + pad * 2, px * 1.2, px * 0.18)
+          ctx.fill()
+        }
+    }
     if (tx.shadow && tx.shadow.on) {
       ctx.shadowColor = tx.shadow.color
       ctx.shadowBlur = (tx.shadow.blur / 100) * px * 2
@@ -148,10 +203,18 @@ export function drawText(cv, text, t, dur) {
       ctx.lineWidth = (tx.outline.width / 100) * px
       ctx.strokeText(l, x0, y)
     }
-    ctx.fillStyle = tx.color
+    ctx.fillStyle = hl && hl.mode === 'solo' ? hl.color : tx.color
     ctx.fillText(l, x0, y)
     ctx.shadowColor = 'transparent'
     ctx.shadowBlur = 0
+    ctx.shadowOffsetY = 0
+    if (marked.length && hl.mode !== 'box') {
+      ctx.save()
+      ctx.textAlign = 'left'
+      ctx.fillStyle = hl.color
+      for (const k of marked) ctx.fillText(k.word, k.x, y)
+      ctx.restore()
+    }
   })
   ctx.restore()
 }

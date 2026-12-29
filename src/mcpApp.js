@@ -1,4 +1,5 @@
 // The AI connection, the editor as a whole: projects, settings, files, AI models and the library. None of these need a project open.
+import { moreReference } from './mcpMore.js'
 import { toUrl, ASPECTS } from './state.js'
 import { currentJob, cancelJob, startJob, jobRunning } from './mcpJobs.js'
 import { openedVideo } from './followSubject.js'
@@ -153,6 +154,7 @@ export async function appTool(name, args, ctxRef) {
           colourPresets: CC_PRESETS.map((c) => c.name),
           blendModes: BLEND_LIST.map(([id]) => id),
           labels: Object.keys(LABELS),
+          ...moreReference(),
           fonts: TEXT_FONTS,
           textAnimations: TEXT_ANIMS.map((a) => a.id),
           textPresets: TEXT_PRESETS.map((p) => p.name),

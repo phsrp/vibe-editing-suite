@@ -13,6 +13,7 @@ const ffprobePath = unpack(require('ffprobe-static').path)
 // (see fastIndex.js). The scheme has to be known before the app is ready.
 const fastIndex = require('./fastIndex.js')
 const stabilizer = require('./stabilize.js')
+const analyse = require('./analyse.js')
 protocol.registerSchemesAsPrivileged([{ scheme: 'vibe-media', privileges: { standard: true, secure: true, stream: true, supportFetchAPI: true, corsEnabled: true } }])
 app.whenReady().then(() => protocol.handle('vibe-media', fastIndex.serve))
 ipcMain.on('media:indexAtEnd', (e, file) => (e.returnValue = fastIndex.needsIt(String(file))))
@@ -211,6 +212,12 @@ ipcMain.handle('audio:loudness', (_e, { file, stream, from, to }) =>
     })
   })
 )
+// listening to / looking at files (see analyse.js): speech for auto-ducking, shot changes, beats
+analyse.init({ ffmpegPath })
+ipcMain.handle('audio:speech', (_e, o) => analyse.speechTimes(o))
+ipcMain.handle('media:scenes', (_e, o) => analyse.sceneCuts(o))
+ipcMain.handle('audio:sync', (_e, o) => analyse.syncOffset(o))
+ipcMain.handle('audio:beats', (_e, o) => analyse.beatTimes(o))
 ipcMain.handle('media:extractAudio', (_e, { file, id, streams }) => extractAudioFiles(file, id, streams))
 
 async function describeFile(file) {
@@ -1286,6 +1293,8 @@ if (process.env.VIBE_SELFTEST) {
   app.commandLine.appendSwitch('disable-frame-rate-limit')
   app.commandLine.appendSwitch('use-fake-device-for-media-stream')
   app.commandLine.appendSwitch('use-fake-ui-for-media-stream')
+  // tests make no sound: everything still runs (and the meters still measure), it just never reaches the speakers. VIBE_SOUND=1 plays it.
+  if (!process.env.VIBE_SOUND) app.commandLine.appendSwitch('mute-audio')
 }
 app.whenReady().then(() => {
   const { session } = require('electron')
@@ -1314,7 +1323,7 @@ const cleanJobs = new Map()
 ipcMain.handle('audio:clean', (_e, { file, clean }) => {
   const ac = require('./audioClean.js')
   if (!ac.cleanChain(clean) || !file || !fs.existsSync(file)) return null
-  const jobKey = crypto.createHash('sha1').update([file, fs.statSync(file).mtimeMs, JSON.stringify([clean.nr || 0, !!clean.rumble, clean.voice || ''])].join('|')).digest('hex').slice(0, 16)
+  const jobKey = crypto.createHash('sha1').update([file, fs.statSync(file).mtimeMs, JSON.stringify(require('./audioClean.js').cleanKey(clean))].join('|')).digest('hex').slice(0, 16)
   if (cleanJobs.has(jobKey)) return cleanJobs.get(jobKey)
   const job = (async () => {
     const dir = path.join(app.getPath('userData'), 'cleaned')
