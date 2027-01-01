@@ -25,32 +25,19 @@ A Windows video editor and picture editor focused on simplicity with many featur
 
 <div align="center">
 
-## Connect an AI app (MCP)
+## What's included
 
-An AI app on your PC, such as Claude, can use the whole editor for you while it is open: video and pictures. It uses [MCP](https://modelcontextprotocol.io), an open standard for connecting AI apps to programs. It is off until you turn it on.
+</div>
 
-1. Open **Settings > AI connection** and turn the switch on.
-2. Copy the text from the setup guide on that page into your AI app. For Claude Desktop that is Settings > Developer > Edit Config, then restart it. For Claude Code it is one command. If you use Claude Code inside the Claude desktop app, paste that command into a Code chat and ask Claude to add it.
-3. Start a new chat in your AI app and ask something like "look at my timeline and add a title at the start", or "make a thumbnail in the style of this picture".
+- SAM 2.1 (motion tracking, auto mask etc.)
+- All the basic editor functions
+- Auto captions via Whisper
+- Built in photo editor for basic thumbnails (masking layers all included)
+- And more!
 
-**What it can do:** nearly everything you can do with the mouse.
+<div align="center">
 
-- **Video:** see the picture at any moment, and cut, trim, move and arrange clips and tracks, with text, keyframes, speed, transitions, effects, colour, LUTs, green screen, masks, steadying shaky clips, sound clean-up (noise gate, equaliser, compressor), mono or stereo sound tracks and markers. It can also make speed ramps, animate effects, add shapes, stickers and adjustment layers, use blend modes, turn music down under speech, put markers on the beat, find the cuts in a recording, switch between combined cameras, work with several timelines, and save and use looks. It can use the trim tools (ripple, roll, slip, slide), In and Out marks and nests, measure how loud the sound is, and write new transitions.
-- **Tracking:** "zoom in and track that person" follows them with normal keyframes you can edit, and masks can follow a subject too.
-- **Captions and speech:** make captions from speech, cut words, filler words and pauses out by text, light up each word as it is said, save subtitles.
-- **Pictures:** make thumbnails and posters with layers, blend modes, gradients, shapes and glows, cut a subject out of its background, paint with real brushes, make selections, and look at a picture on your PC to copy its style.
-- **Finishing:** save projects, go back to earlier versions, and export videos (all of it, a part, the part between the In and Out marks, or chosen clips) as a video, GIF, single frame or see-through video, one by one or in a queue, and pictures, with long jobs showing their progress and a Cancel button.
-- **The editor itself:** open and switch projects, and change settings, themes and shortcuts.
-
-Tracking and smart cut-outs use the tracking AI model, and captions use the speech model. If one is missing, the AI can download it after you allow it.
-
-You see every change as it happens, and Ctrl+Z takes it back. The editor asks you first before it deletes clips, opens or adds files, saves or exports, changes a setting, downloads something or uses the microphone. Things it cannot do: draw with pen pressure in real time, move the panels around, install updates.
-
-The connection only works on this PC, and any MCP app that can start a local program can use it. Open the editor first: if your AI app was started while the editor was closed, or the editor has just updated, restart the AI app or reconnect it.
-
-## Tutorial included, don't worry
-
-*(for new users: there is an included tutorial, do not worry)*
+## Tutorial included
 
 The first time you open the video editor or the picture editor, a short tour shows you the key features, one step at a time. You can skip it, and replay it any time with the **?** button at the top.
 
@@ -68,23 +55,6 @@ Every feature is also listed in the menus at the top (File, Edit, Clip, Add, Pla
 4. **If Windows says "Windows protected your PC":** the installer is not code-signed yet, so Windows is careful with it. Click **More info**, then **Run anyway**.
 
 You only do this once. After that the app checks for a new version each time it opens and asks before downloading it, so you can update from inside the app.
-
-## What the version numbers mean
-
-Every version is three numbers separated by dots, for example **1.7.1**:
-
-```
-  1   .   7   .   1
-  │       │       └── minor update: fixes and small improvements
-  │       └────────── major update: a big batch of new features (counts from 0 to 9)
-  └────────────────── goes up by one when the major number would pass 9
-```
-
-- **Minor update (the last number)** goes up for small changes: bug fixes, polish, small additions. `1.7.0` → `1.7.1`.
-- **Major update (the middle number)** goes up for a big update with new features, and the minor number starts again from 0. `1.7.1` → `1.8.0`. It counts from 0 up to 9.
-- **The first number** only changes when the major number runs out: after `1.9.x` the next big update is `2.0.0`.
-
-So a bigger number on the left always means a newer version: `1.7.1` is newer than `1.7.0`, and `1.8.0` is newer than `1.7.9`.
 
 ## Built with
 
